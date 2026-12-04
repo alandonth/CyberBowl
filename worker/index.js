@@ -1,0 +1,218 @@
+const TEAMS = ['New York','Miami','Washington','Los Angeles','Dallas','Minnesota','Indianapolis','Cleveland','Chicago','San Francisco','Denver','Seattle'];
+const PLAYS = ['Run Left','Run Right','Short Pass','Long Pass'];
+const POWERS = [
+  {id:'stuffed',name:'RUN STUFFED',line:'Stop a run cold',detail:'If the opponent runs, force no gain.'},
+  {id:'sack',name:'QB SACK!',line:'Bring the heat',detail:'On a Long Pass, roll blue for yards lost.'},
+  {id:'catch',name:'BIG CATCH!',line:'Take it to the house',detail:'After a completed pass, roll blue for extra yards.'}
+];
+// Rows are Defense; columns are Offense, matching the physical card alignment.
+const MATRIX = [
+  ['-5','5','red','yellow'],
+  ['blue','-5','red','choice'],
+  ['5','blue','x','yellow+white'],
+  ['5','blue','red+white','x']
+];
+const DICE = {blue:[0,3,5,5,10,10],red:[0,5,5,10,15,15],yellow:[0,20,20,25,30,30],white:['catch','catch','turn over','turn over','incomplete','incomplete']};
+const MEMORY = new Map();
+const json = (data,status=200)=>new Response(JSON.stringify(data),{status,headers:{'content-type':'application/json; charset=utf-8','cache-control':'no-store','access-control-allow-origin':'*'}});
+const codegen=()=>Array.from({length:5},()=> 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'[Math.floor(Math.random()*32)]).join('');
+const cleanName=v=>String(v||'').trim().replace(/[<>]/g,'').slice(0,18)||'PLAYER';
+const freshState=(creator)=>({code:'',phase:'lobby',version:1,createdAt:Date.now(),players:[{id:'p1',name:cleanName(creator),team:'',powers:[],ready:false},{id:'p2',name:'',team:'',powers:[],ready:false}],offense:0,quarter:1,score:[0,0],possession:0,down:1,spot:25,firstDown:35,offensePlay:null,defensePlay:null,picks:{},pickStartedAt:null,selectedPower:null,powerStartedAt:null,rolls:{},pendingDice:[],result:null,log:[],winner:null});
+async function getRoom(env,code){
+  if(env?.DB) { const row=await env.DB.prepare('SELECT state_json,version FROM matches WHERE code=?').bind(code).first(); if(!row)return null; const s=JSON.parse(row.state_json);s.version=row.version;return s; }
+  return MEMORY.get(code)||null;
+}
+async function putRoom(env,s){
+  if(env?.DB){const v=s.version||1;await env.DB.prepare('INSERT INTO matches(code,state_json,version,updated_at) VALUES(?,?,?,?) ON CONFLICT(code) DO UPDATE SET state_json=excluded.state_json,version=excluded.version,updated_at=excluded.updated_at').bind(s.code,JSON.stringify(s),v,Date.now()).run();}
+  else MEMORY.set(s.code,structuredClone(s));
+}
+function visibleState(s,player){return {...s,viewer:player,picks:s.phase==='playing'?{[player]:s.picks?.[player]}:s.picks,players:s.players.map((p,i)=>({...p,powers:s.phase==='lobby'||i===player?p.powers:[],used:i===player?p.used:[]}))};}
+function pushLog(s,message){s.log.unshift({message,at:Date.now()});s.log=s.log.slice(0,14);}
+function moveSpot(s,yards){
+  const next=s.spot+yards;
+  if(next>=100){s.score[s.offense]+=7;pushLog(s,`${s.players[s.offense].team} scores a touchdown · 7 points`);nextPossession(s);return 'TOUCHDOWN!';}
+  if(next<=0){s.score[1-s.offense]+=2;pushLog(s,`${s.players[1-s.offense].team} scores a safety · 2 points`);nextPossession(s);return 'SAFETY!';}
+  s.spot=Math.max(0,next);
+  if(s.spot>=s.firstDown){s.down=1;s.firstDown=Math.min(100,s.spot+10);return 'FIRST DOWN!';}
+  s.down++;
+  if(s.down>4){pushLog(s,`Turnover on downs at the ${s.spot}`);nextPossession(s);return 'TURNOVER ON DOWNS';}
+  return yards>0?`GAIN OF ${yards}!`:yards<0?`LOSS OF ${Math.abs(yards)}!`:'NO GAIN!';
+}
+function nextPossession(s,nextSpot=25){
+  s.possession++;
+  if(s.possession>=2){
+    s.possession=0;
+    if(s.quarter===4){s.phase='over';s.winner=s.score[0]===s.score[1]?'TIE':s.score[0]>s.score[1]?0:1;pushLog(s,'FINAL WHISTLE');return;}
+    s.quarter++;if(s.quarter===3){s.offense=1-s.offense;s.players.forEach(p=>p.used=[]);}
+  }else s.offense=1-s.offense;
+  s.down=1;s.spot=Math.max(1,Math.min(99,nextSpot));s.firstDown=Math.min(100,s.spot+10);s.phase='playing';s.picks={};s.offensePlay=null;s.defensePlay=null;s.selectedPower=null;s.pendingDice=[];s.rolls={};s.result=null;s.pickStartedAt=Date.now();
+}
+function resolveTable(s){
+  const d=PLAYS.indexOf(s.defensePlay),o=PLAYS.indexOf(s.offensePlay),cell=MATRIX[d][o];
+  if(cell==='choice'){s.phase='choice';s.pendingDice=['yellow'];return;}
+  if(cell==='x'){const headline=moveSpot(s,0);s.result={headline:headline==='TURNOVER ON DOWNS'?headline:'INCOMPLETE!',yards:0,note:headline==='TURNOVER ON DOWNS'?'Fourth down. Possession changes.':'No catch. Ball stays put; next down.'};finishPlay(s);return;}
+  if(cell==='5'||cell==='-5'){applyYards(s,Number(cell));return;}
+  if(cell==='red'||cell==='blue'||cell==='yellow'){s.pendingDice=[cell];s.rolls={};s.phase='rolling';return;}
+  s.pendingDice=cell.split('+');s.rolls={};s.phase='rolling';
+}
+function applyYards(s,yards,note=''){
+  const headline=moveSpot(s,yards);
+  s.result={headline,yards,note,spot:s.spot,down:s.down};finishPlay(s);
+}
+function finishPlay(s){
+  if(s.phase!=='over')s.phase='result';
+  s.pendingDice=[];s.rolls={};s.picks={};s.offensePlay=null;s.defensePlay=null;s.selectedPower=null;s.pickStartedAt=null;
+}
+function settleDice(s){
+  const vals=s.rolls;const white=vals.white;let yards=0,note='';
+  if(s.specialType){
+    const total=Object.values(vals).reduce((n,v)=>n+(typeof v==='number'?v:0),0),type=s.specialType;s.specialType=null;
+    if(type==='fieldGoal'){
+      if(total>100-s.spot){s.score[s.offense]+=3;pushLog(s,`FIELD GOAL · ${s.players[s.offense].team} +3`);s.result={headline:'FIELD GOAL!',yards:0,note:`${total} yards on the dice · 3 points`};nextPossession(s);s.phase='result';}
+      else {pushLog(s,'FIELD GOAL MISSED');s.result={headline:'NO GOOD!',yards:0,note:`${total} yards on the dice · opponent takes over`};nextPossession(s,100-s.spot);s.phase='result';}
+      return;
+    }
+    if(type==='punt'){
+      const landing=s.spot+total;pushLog(s,`PUNT · ${total} yards`);s.result={headline:landing>=100?'TOUCHBACK!':'PUNT AWAY',yards:total,note:landing>=100?'Punt reaches the end zone · opponent starts at the 25.':`${total}-yard punt · opponent takes over`};nextPossession(s,landing>=100?25:100-landing);s.phase='result';return;
+    }
+  }
+  if(white==='turn over'){pushLog(s,'INTERCEPTION!');s.result={headline:'TURNOVER!',yards:0,note:'Defense intercepts and takes over at the spot.'};nextPossession(s);s.phase='result';return;}
+  if(white==='incomplete'){const headline=moveSpot(s,0);s.result={headline:headline==='TURNOVER ON DOWNS'?headline:'INCOMPLETE!',yards:0,note:headline==='TURNOVER ON DOWNS'?'Fourth down. Possession changes.':'No catch. Ball stays put; next down.'};finishPlay(s);return;}
+  for(const [die,val] of Object.entries(vals))if(die!=='white')yards+=Number(val);
+  if(s.selectedPower==='sack'&&s.offensePlay==='Long Pass') {yards=-Math.abs(Number(vals.blue)||5);note='QB SACK!';}
+  if(s.selectedPower==='catch'&&white==='catch'&&s.offensePlay.includes('Pass')&&!vals.yac){s.pendingDice=['yac'];s.rolls={...vals};s.phase='rolling';return;}
+  if(vals.yac!==undefined){yards+=Number(vals.yac);note=`BIG CATCH! +${vals.yac} yards after catch`}
+  applyYards(s,yards,note);
+}
+function finishRollIfReady(s){if(s.pendingDice.every(d=>s.rolls[d]!==undefined))settleDice(s);}
+async function mutate(env,code,fn){
+  for(let i=0;i<4;i++){
+    const s=await getRoom(env,code);if(!s)return {error:'Game code not found.',status:404};const version=s.version||1;const result=fn(s);
+    if(result?.error)return {error:result.error,status:result.status||400};
+    s.version=version+1;
+    if(env?.DB){const r=await env.DB.prepare('UPDATE matches SET state_json=?,version=?,updated_at=? WHERE code=? AND version=?').bind(JSON.stringify(s),s.version,Date.now(),code,version).run();if(!r.meta?.changes)continue;}
+    else MEMORY.set(code,structuredClone(s));
+    return {state:s,extra:result};
+  }
+  return {error:'The other player updated the game. Try again.',status:409};
+}
+async function api(req,env,url){
+  if(req.method==='OPTIONS')return new Response(null,{status:204,headers:{'access-control-allow-origin':'*','access-control-allow-methods':'GET,POST,OPTIONS','access-control-allow-headers':'content-type'}});
+  const body=req.method==='POST'?await req.json().catch(()=>({})):{};
+  if(url.pathname==='/api/create'){
+    const s=freshState(body.name);let code;for(let i=0;i<5;i++){code=codegen();if(!await getRoom(env,code))break;}s.code=code;s.pickStartedAt=null;await putRoom(env,s);return json({code,player:0,state:s});
+  }
+  if(url.pathname==='/api/join'){
+    const code=String(body.code||'').toUpperCase().replace(/[^A-Z0-9]/g,'').slice(0,5),s=await getRoom(env,code);if(!s)return json({error:'That game code was not found.'},404);if(s.players[1].name)return json({error:'That game already has two players.'},409);s.players[1]={id:'p2',name:cleanName(body.name),team:'',powers:[],ready:false};s.version=(s.version||1)+1;await putRoom(env,s);return json({code,player:1,state:s});
+  }
+  if(url.pathname==='/api/state'){
+    const code=url.searchParams.get('code')||'',player=Number(url.searchParams.get('player'));let s=await getRoom(env,code);if(!s)return json({error:'Game code not found.'},404);
+    if(s.phase==='playing'&&s.pickStartedAt&&Date.now()-s.pickStartedAt>20000){
+      await mutate(env,code,r=>{if(r.phase!=='playing'||Date.now()-r.pickStartedAt<=20000)return;for(let p=0;p<2;p++)if(!r.picks[p])r.picks[p]=(p===r.offense?PLAYS:['Run Left','Run Right','Short Pass','Long Pass'])[Math.floor(Math.random()*4)];r.offensePlay=r.picks[r.offense];r.defensePlay=r.picks[1-r.offense];r.phase='power';r.powerStartedAt=Date.now();pushLog(r,'CLOCK EXPIRED · plays revealed');});
+    }else if(s.phase==='power'&&s.powerStartedAt&&Date.now()-s.powerStartedAt>8000){
+      await mutate(env,code,r=>{if(r.phase!=='power'||Date.now()-r.powerStartedAt<=8000)return;r.passed={0:true,1:true};if(r.selectedPower==='stuffed'){moveSpot(r,0);r.result={headline:'RUN STUFFED!',yards:0,note:'Defense shuts it down at the line.'};finishPlay(r);}else if(r.selectedPower==='sack'){r.pendingDice=['blue'];r.rolls={};r.phase='rolling';}else resolveTable(r);});
+    }
+    s=await getRoom(env,code);return json({state:visibleState(s,player)});
+  }
+  const code=String(body.code||'').toUpperCase(),player=Number(body.player);
+  const out=await mutate(env,code,s=>{
+    if(![0,1].includes(player))return {error:'Choose a player slot.'};
+    if(!s.players[player].name)return {error:'That player has not joined yet.'};
+    if(url.pathname==='/api/setup'){
+      if(s.phase!=='lobby')return {error:'The game has already started.'};
+      const team=TEAMS.includes(body.team)?body.team:null,powers=Array.isArray(body.powers)?body.powers.filter(x=>POWERS.some(p=>p.id===x)).slice(0,2):[];
+      if(!team||powers.length!==2)return {error:'Choose a team and exactly two power cards.'};
+      if(s.players[1-player].team===team)return {error:'Each player needs a different team.'};
+      s.players[player].team=team;s.players[player].powers=powers;s.players[player].ready=true;
+      if(s.players.every(p=>p.ready)){s.phase='playing';s.pickStartedAt=Date.now();pushLog(s,'KICKOFF! Choose your first play.');}
+      return;
+    }
+    if(url.pathname==='/api/pick'){
+      if(s.phase!=='playing')return {error:'Play selection is closed.'};
+      if(s.picks[player])return {error:'Your play is already locked in.'};
+      const choices=player===s.offense?PLAYS:['Run Left','Run Right','Short Pass','Long Pass'];if(!choices.includes(body.play))return {error:'Invalid play card.'};
+      s.picks[player]=body.play;
+      if(Object.keys(s.picks).length===2){s.offensePlay=s.picks[s.offense];s.defensePlay=s.picks[1-s.offense];s.phase='power';s.powerStartedAt=Date.now();pushLog(s,`PLAY REVEALED · ${s.offensePlay} vs ${s.defensePlay}`);}
+      return;
+    }
+    if(url.pathname==='/api/power'){
+      if(s.phase!=='power')return {error:'No power-up window is open.'};
+      if(s.selectedPower)return {error:'A power-up was already played on this down.'};
+      const id=body.id;
+      if(id&&(!s.players[player].powers.includes(id)||s.players[player].used?.includes(id)))return {error:'That power card is unavailable.'};
+      if(id){
+        const eligible=id==='stuffed'?player===1-s.offense&&s.offensePlay.startsWith('Run'):id==='sack'?player===1-s.offense&&s.offensePlay==='Long Pass':id==='catch'?player===s.offense&&s.offensePlay.includes('Pass'):false;
+        if(!eligible)return {error:'That power card does not apply to this play.'};
+        s.selectedPower=id;s.players[player].used=[...(s.players[player].used||[]),id];pushLog(s,`${POWERS.find(p=>p.id===id).name} played!`);
+      }
+      s.passed=s.passed||{};s.passed[player]=true;
+      if(s.selectedPower||Object.keys(s.passed).length===2){
+        s.passed={};
+        if(s.selectedPower==='stuffed'){moveSpot(s,0);s.result={headline:'RUN STUFFED!',yards:0,note:'Defense shuts it down at the line.'};finishPlay(s);}
+        else if(s.selectedPower==='sack'){s.pendingDice=['blue'];s.rolls={};s.phase='rolling';}
+        else resolveTable(s);
+      }
+      return;
+    }
+    if(url.pathname==='/api/choose'){
+      if(s.phase!=='choice'||player!==s.offense)return {error:'Only offense can make this choice.'};
+      if(body.choice==='15'){applyYards(s,15,'Safe play: guaranteed 15 yards.');}
+      else if(body.choice==='yellow'){s.pendingDice=['yellow'];s.rolls={};s.phase='rolling';}
+      else return {error:'Choose 15 or yellow.'};return;
+    }
+    if(url.pathname==='/api/roll'){
+      if(s.phase!=='rolling'||!s.pendingDice.includes(body.die)||s.rolls[body.die]!==undefined)return {error:'That die cannot be rolled right now.'};
+      const faces=DICE[body.die==='yac'?'blue':body.die];if(!faces)return {error:'Unknown die.'};s.rolls[body.die]=faces[Math.floor(Math.random()*faces.length)];pushLog(s,`${body.die.toUpperCase()} DICE · ${s.rolls[body.die]}`);finishRollIfReady(s);return;
+    }
+    if(url.pathname==='/api/special'){
+      if(s.phase!=='playing'||player!==s.offense)return {error:'Only offense can call special teams.'};
+      if(body.action==='fieldGoal'&&s.down!==4)return {error:'Field goals are available on fourth down.'};
+      if(!['fieldGoal','punt'].includes(body.action))return {error:'Unknown special teams call.'};
+      s.specialType=body.action;s.pendingDice=body.action==='fieldGoal'?['blue','red','yellow']:['blue','red','yellow'];s.rolls={};s.phase='rolling';pushLog(s,body.action==='punt'?'PUNT CALLED':'FIELD GOAL ATTEMPT');return;
+    }
+    if(url.pathname==='/api/next'){
+      if(s.phase!=='result')return {error:'The play is not finished yet.'};if(s.quarter>=4&&s.possession===0){s.phase='over';s.winner=s.score[0]===s.score[1]?'TIE':s.score[0]>s.score[1]?0:1;return;}s.phase='playing';s.result=null;s.picks={};s.selectedPower=null;s.pickStartedAt=Date.now();return;
+    }
+    return {error:'Unknown action.',status:404};
+  });
+  return out.error?json({error:out.error},out.status):json({state:visibleState(out.state,player)});
+}
+
+const HTML = `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="theme-color" content="#06101d"><meta name="apple-mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-status-bar-style" content="black-translucent"><meta name="description" content="A head-to-head retro football card battle. Pick a play, roll the dice and drive downfield."><link rel="manifest" href="/manifest.webmanifest"><link rel="icon" href="/icon.svg"><link rel="apple-touch-icon" href="/icon.svg"><title>CyberBowl</title>
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Press+Start+2P&family=VT323&display=swap');
+:root{--bg:#08121b;--panel:#0d1b2b;--panel2:#122438;--line:#24374b;--muted:#9aabc0;--white:#f5f6eb;--lime:#d7ff46;--orange:#ff875d;--cyan:#6fe6e1;--red:#ff5358;--blue:#4b9fff;--shadow:0 18px 48px #0006}*{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse at 50% -20%,#173548 0,transparent 50%),var(--bg);color:var(--white);font-family:'VT323',monospace;min-height:100dvh}body:after{content:'';position:fixed;inset:0;pointer-events:none;z-index:8;background:repeating-linear-gradient(0deg,#00000012 0,#00000012 1px,transparent 1px,transparent 4px)}button,input{font:inherit}button{color:inherit;cursor:pointer}#app{max-width:540px;margin:auto;min-height:100dvh;padding:18px 16px calc(28px + env(safe-area-inset-bottom));position:relative}.top{display:flex;align-items:center;justify-content:space-between;margin-bottom:22px}.brand{display:flex;gap:10px;align-items:center}.brand-mark{height:36px;width:36px;background:var(--lime);color:#07111f;display:grid;place-items:center;font-weight:900;font-size:19px;clip-path:polygon(12% 0,88% 0,100% 12%,100% 88%,88% 100%,12% 100%,0 88%,0 12%)}.brand-name{font-family:'Press Start 2P',monospace;font-weight:400;font-size:10px;line-height:1.4;letter-spacing:0}.brand-name small{display:block;color:var(--lime);font:7px 'Press Start 2P',monospace;letter-spacing:0;margin-top:5px}.status{font:8px 'Press Start 2P',monospace;color:var(--cyan);letter-spacing:.9px}.eyebrow{font:8px 'Press Start 2P',monospace;letter-spacing:1.8px;color:var(--lime);text-transform:uppercase}.hero{margin:32px 0 26px}.hero h1{font-family:'Press Start 2P',monospace;font-size:clamp(30px,8vw,45px);line-height:1.28;letter-spacing:-2px;margin:11px 0 15px;text-transform:uppercase;font-weight:900}.hero h1 span{color:var(--lime)}.hero p{font-size:18px;color:#b5c4d2;max-width:370px;line-height:1.15;margin:0}.panel{border:1px solid var(--line);border-radius:2px;background:linear-gradient(145deg,#102b37,#0c1d2b);padding:17px;margin:13px 0;box-shadow:5px 5px 0 #020811;border:2px solid #38536a}.panel h2{font-family:'Press Start 2P',monospace;font-size:10px;line-height:1.65;text-transform:uppercase;letter-spacing:0;margin:0 0 8px}.field{width:100%;border:1px solid #334a62;background:#091522;color:white;border-radius:8px;padding:13px 12px;font:20px 'VT323',monospace;outline:none;margin:8px 0}.field:focus{border-color:var(--lime);box-shadow:0 0 0 2px #c8f16922}.btn{border:0;border-radius:2px;border:2px solid #e4ffa7;background:var(--lime);color:#0b1723;text-transform:uppercase;font-family:'Press Start 2P',monospace;font-weight:400;font-size:10px;line-height:1.7;letter-spacing:0;padding:12px 10px;min-height:52px;width:100%;box-shadow:4px 4px 0 #6c8f2d;transition:transform .12s,filter .12s}.btn:active,.choice:active,.power:active{transform:translateY(2px);filter:brightness(.9)}.btn.secondary{background:#20354b;color:white;box-shadow:0 4px 0 #101f2e}.btn.ghost{background:transparent;border:1px solid #40576e;box-shadow:none;color:#dbe4e8}.row{display:flex;gap:9px}.row>*{flex:1}.hint{font:16px 'VT323',monospace;color:var(--muted);line-height:1.5}.divider{height:1px;background:var(--line);margin:18px 0}.codebox{display:flex;align-items:center;justify-content:space-between;background:#091522;border:2px dashed #58738a;border-radius:2px;padding:12px 14px;margin:12px 0}.code{font:700 20px 'Press Start 2P',monospace;letter-spacing:4px;color:var(--lime)}.team-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:7px;margin:10px 0 15px}.team{border:2px solid #2f4458;background:#0a1724;border-radius:2px;padding:10px 4px;color:#dce4e8;text-align:center;font-size:19px;font-weight:700}.team.selected{border-color:var(--lime);background:#293a26;color:var(--lime);box-shadow:inset 0 0 0 1px var(--lime)}.powers{display:grid;grid-template-columns:1fr;gap:8px;margin:10px 0 15px}.power{border:2px solid #33475b;border-radius:2px;padding:12px;background:#0a1724;text-align:left}.power.selected{border-color:var(--orange);box-shadow:inset 0 0 0 1px var(--orange);background:#30231f}.power b{display:block;font-size:18px;color:var(--orange);letter-spacing:.6px}.power small{display:block;color:#b3c0ce;font-size:14px;margin-top:2px}.scoreboard{border:1px solid #31465b;border-radius:2px;background:#091522;padding:14px;margin:12px 0;border:2px solid #405a67;box-shadow:4px 4px 0 #020811}.scoretop{display:flex;justify-content:space-between;font:8px 'Press Start 2P',monospace;letter-spacing:1px;color:var(--muted)}.scores{display:grid;grid-template-columns:1fr auto 1fr;align-items:center;gap:10px;margin:12px 0}.club{text-align:center;font-size:15px;color:#c5d1dc;line-height:1}.club strong{display:block;font-size:34px;color:white;margin-top:4px}.club.off strong{color:var(--lime)}.dash{font:16px 'Press Start 2P',monospace;color:#52677b}.fieldbar{height:18px;border:2px solid #c6e08e;border-radius:0;background:repeating-linear-gradient(90deg,#2e8545 0 9%,#cbe790 9% 9.5%,#2e8545 9.5% 10%);position:relative;margin:22px 4px 6px}.ball{position:absolute;width:22px;height:22px;border:3px solid var(--lime);border-radius:50%;background:#07111f;top:50%;transform:translate(-50%,-50%);transition:left .4s cubic-bezier(.2,.8,.2,1);box-shadow:0 0 18px #c8f169aa}.endlabels{display:flex;justify-content:space-between;color:#7e94a9;font:8px 'Press Start 2P',monospace}.game-meta{display:grid;grid-template-columns:repeat(3,1fr);gap:7px;margin:14px 0}.metric{padding:10px;border:1px solid #263b50;border-radius:8px;background:#0b1927;text-align:center}.metric small{display:block;font:8px 'Press Start 2P',monospace;color:var(--muted);letter-spacing:.8px}.metric b{font-size:20px}.phase-title{display:flex;justify-content:space-between;align-items:center;margin:17px 2px 8px}.phase-title h2{margin:0;text-transform:uppercase;font-size:22px}.clock{font:700 15px 'Press Start 2P',monospace;color:var(--orange)}.play-grid{display:grid;grid-template-columns:1fr 1fr;gap:9px}.choice{min-height:79px;border:2px solid #52728b;border-radius:2px;text-align:left;padding:13px;background:linear-gradient(140deg,#163149,#102133);position:relative;overflow:hidden}.choice:after{content:'';position:absolute;right:-17px;bottom:-31px;width:82px;height:82px;border:1px solid #6480a344;transform:rotate(35deg)}.choice span{display:block;font:8px 'Press Start 2P',monospace;color:var(--cyan);letter-spacing:1px}.choice b{font-size:22px;text-transform:uppercase}.choice.locked{opacity:.45;cursor:default}.hiddenpick{text-align:center;color:var(--muted);font:12px 'DM Mono',monospace;padding:13px}.rolls{display:grid;grid-template-columns:repeat(2,1fr);gap:8px}.die{border:2px solid #364a5d;background:#132438;border-radius:2px;padding:16px 10px;text-align:center;min-height:103px;display:flex;flex-direction:column;justify-content:center;align-items:center}.die .face{font:900 22px 'Press Start 2P',monospace}.die small{font:8px 'Press Start 2P',monospace;color:#b2c1d0;letter-spacing:1.2px;margin-top:7px}.die.canroll{border-color:var(--lime);box-shadow:0 0 22px #c8f16930;animation:pulse 1.3s infinite}.die.rolled{background:#24391f;border-color:var(--lime);color:var(--lime)}@keyframes pulse{50%{box-shadow:0 0 28px #c8f16970}}.result{border:2px solid var(--lime);border-radius:14px;text-align:center;padding:24px 15px;background:radial-gradient(ellipse at center,#273b23,#0b1825 75%);margin:13px 0;animation:slam .35s cubic-bezier(.2,1.4,.5,1)}@keyframes slam{from{transform:scale(.83);opacity:.2}to{transform:scale(1);opacity:1}}.result .result-tag{font:8px 'Press Start 2P',monospace;color:var(--lime);letter-spacing:2px}.result h1{font-family:'Press Start 2P',monospace;font-size:clamp(20px,6vw,30px);line-height:1.4;text-transform:uppercase;margin:11px 0 8px;color:white;text-shadow:3px 3px 0 #46612b}.result p{margin:0;color:#c1ceb8;font-size:16px}.versus{display:flex;justify-content:space-between;align-items:center;font-size:16px;color:#aab9c6;margin:10px 2px}.vs{font:8px 'Press Start 2P',monospace;color:#758b9c}.wait{text-align:center;padding:24px 12px;color:#c8d3dc}.wait .spin{font-size:32px;animation:spin 1.5s linear infinite;display:block;margin-bottom:6px}@keyframes spin{to{transform:rotate(360deg)}}.log{font:16px 'VT323',monospace;color:#8fa3b5;max-height:98px;overflow:auto}.log div{padding:5px 0;border-bottom:1px solid #203448}.toast{position:fixed;bottom:22px;left:50%;transform:translateX(-50%);background:#eff6e6;color:#0b1723;font:12px 'DM Mono',monospace;padding:11px 16px;border-radius:8px;box-shadow:var(--shadow);z-index:4}.foot{font:8px 'Press Start 2P',monospace;color:#63798c;text-align:center;margin:22px 0 4px;letter-spacing:.8px}.hide{display:none!important}@media(min-width:600px){#app{padding-top:25px}.hero{margin-top:44px}}
+</style></head><body><main id="app"></main><script>
+const POWERS=${JSON.stringify(POWERS)},TEAMS=${JSON.stringify(TEAMS)},PLAYS=${JSON.stringify(PLAYS)};
+let room=null,player=0,busy=false,polling=false,timer=null,toastTimer=null;
+const app=document.querySelector('#app'),saved=JSON.parse(localStorage.getItem('cyberbowl-room')||'null');
+const h=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const api=async(path,body)=>{const r=await fetch('/api/'+path,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({...body,code:room?.code,player})});const d=await r.json();if(!r.ok)throw Error(d.error||'Something went wrong');if(d.state){room=d.state;render()}return d};
+function toast(msg){let n=document.querySelector('.toast');if(n)n.remove();n=document.createElement('div');n.className='toast';n.textContent=msg;document.body.append(n);clearTimeout(toastTimer);toastTimer=setTimeout(()=>n.remove(),2300)}
+function shell(content){return \`<header class="top"><div class="brand"><div class="brand-mark">CB</div><div class="brand-name">CYBERBOWL<small>8-BIT FOOTBALL · 1.0</small></div></div><div class="status">● LIVE MATCH</div></header>\${content}<footer class="foot">TWO PLAYERS · ONE FIELD · NO HUDDLE TOO LONG</footer>\`}
+function landing(){app.innerHTML=shell(\`<section class="hero"><div class="eyebrow">PICK YOUR PLAY. BEAT THE CLOCK.</div><h1>Call the<br><span>shot.</span></h1><p>Retro football strategy. Secret play cards. Big dice drama. Bring a friend into the game with one code.</p></section><section class="panel"><h2>Start a new match</h2><input class="field" id="name" maxlength="18" placeholder="Your player name" autocomplete="nickname"><button class="btn" id="create">Create game &amp; get a code</button><p class="hint">No account needed. Your friend joins with your 5-character code.</p></section><section class="panel"><h2>Join a match</h2><input class="field" id="joinname" maxlength="18" placeholder="Your player name" autocomplete="nickname"><input class="field" id="joincode" maxlength="5" placeholder="GAME CODE" style="text-transform:uppercase;letter-spacing:4px"><button class="btn secondary" id="join">Join the game</button></section>\`);
+document.querySelector('#create').onclick=async()=>{try{busy=true;const r=await fetch('/api/create',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({name:document.querySelector('#name').value})});const d=await r.json();player=d.player;room=d.state;save();render()}catch(e){toast(e.message)}finally{busy=false}};
+document.querySelector('#join').onclick=async()=>{try{const r=await fetch('/api/join',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({name:document.querySelector('#joinname').value,code:document.querySelector('#joincode').value})});const d=await r.json();if(!r.ok)throw Error(d.error);room=d.state;player=d.player;save();render()}catch(e){toast(e.message)}};
+}
+function save(){localStorage.setItem('cyberbowl-room',JSON.stringify({code:room.code,player}))}
+function selectedSetup(){const me=room.players[player];return \`<section class="panel"><div class="eyebrow">GAME \${h(room.code)}</div><div class="codebox"><div><div class="hint">INVITE CODE</div><div class="code">\${h(room.code)}</div></div><button class="btn ghost" id="share" style="width:auto;min-height:40px;padding:9px 12px;font-size:14px">Share</button></div><h2>Choose your team</h2><p class="hint">City teams only. Your opponent will choose a different team.</p><div class="team-grid">\${TEAMS.map(t=>\`<button class="team \${me.team===t?'selected':''}" data-team="\${h(t)}">\${h(t)}</button>\`).join('')}</div><div class="divider"></div><h2>Pick two power cards</h2><p class="hint">Choose 2 of 3. A card is used once per half.</p><div class="powers">\${POWERS.map(p=>\`<button class="power \${me.powers.includes(p.id)?'selected':''}" data-power="\${p.id}"><b>\${p.name}</b><small>\${p.detail}</small></button>\`).join('')}</div><button class="btn" id="ready" \${me.ready?'disabled':''}>\${me.ready?'You are ready ✓':'Lock in team & powers'}</button><div class="divider"></div>\${room.players.map((p,i)=>\`<div class="versus"><span>\${h(p.name||'Waiting for opponent')}</span><span class="vs">\${p.ready?\`READY · \${h(p.team)}\`:'CHOOSING…'}</span></div>\`).join('')}<p class="hint">\${room.players[1].name?'Both players lock in to kick off.':'Share the code, then choose your team while your opponent joins.'}</p><button class="btn ghost" id="leave">Leave match</button></section>\`}
+function setup(){app.innerHTML=shell(\`<section class="hero" style="margin-top:23px"><div class="eyebrow">HEAD-TO-HEAD · INVITE ONLY</div><h1>Pick your<br><span>side.</span></h1><p>Choose your city and lock in two power plays before kickoff.</p></section>\${selectedSetup()}\`);document.querySelector('#share').onclick=async()=>{const url=location.href;try{if(navigator.share)await navigator.share({title:'Join my CyberBowl',text:\`Join my game with code \${room.code}\`,url});else{await navigator.clipboard.writeText(\`Join my CyberBowl: \${room.code} · \${url}\`);toast('Invite copied to clipboard')}}catch{}};document.querySelectorAll('[data-team]').forEach(b=>b.onclick=()=>{room.players[player].team=b.dataset.team;render()});document.querySelectorAll('[data-power]').forEach(b=>b.onclick=()=>{let a=room.players[player].powers||[],id=b.dataset.power;if(a.includes(id))a=a.filter(x=>x!==id);else if(a.length<2)a=[...a,id];else toast('Choose exactly two cards');room.players[player].powers=a;render()});document.querySelector('#ready').onclick=async()=>{try{if(!room.players[player].team||room.players[player].powers.length!==2)return toast('Choose a team and two power cards first');await api('setup',{team:room.players[player].team,powers:room.players[player].powers})}catch(e){toast(e.message)}};document.querySelector('#leave').onclick=()=>{localStorage.removeItem('cyberbowl-room');room=null;landing()}}
+function scoreboard(){const a=room.players[0],b=room.players[1],off=room.players[room.offense],pct=Math.max(0,Math.min(100,room.spot));return \`<section class="scoreboard"><div class="scoretop"><span>QUARTER \${room.quarter}</span><span>POSSESSION \${room.possession+1} / 2</span></div><div class="scores"><div class="club \${room.offense===0?'off':''}">\${h(a.team||a.name)}<strong>\${room.score[0]}</strong></div><div class="dash">:</div><div class="club \${room.offense===1?'off':''}">\${h(b.team||b.name)}<strong>\${room.score[1]}</strong></div></div><div class="fieldbar"><div class="ball" style="left:\${pct}%"></div></div><div class="endlabels"><span>OWN GOAL</span><span>50 YD</span><span>GOAL LINE</span></div><div class="game-meta"><div class="metric"><small>DOWN</small><b>\${['','1ST','2ND','3RD','4TH'][room.down]||'1ST'}</b></div><div class="metric"><small>TO GO</small><b>\${Math.max(0,room.firstDown-room.spot)} YDS</b></div><div class="metric"><small>AT THE</small><b>\${room.spot}</b></div></div><div class="versus"><span>\${h(off.team)} has the ball</span><span class="vs">\${h(room.players[1-room.offense].team)} ON D</span></div></section>\`}
+function selectPlay(){const mine=room.picks?.[player],secs=Math.max(0,20-Math.floor((Date.now()-(room.pickStartedAt||Date.now()))/1000)),offense=player===room.offense;const plays=mine?'<div class="wait"><span class="spin">◌</span><b>PLAY LOCKED IN</b><p class="hint">Waiting for '+h(room.players[1-player].name)+'…</p><div class="hiddenpick">Opponent play stays hidden.</div></div>':'<div class="play-grid">'+PLAYS.map(p=>'<button class="choice" data-play="'+p+'"><span>'+(offense?'OFFENSE':'DEFENSE')+' CARD</span><b>'+p+'</b></button>').join('')+'</div>'+(offense?'<div class="divider"></div><div class="eyebrow">SPECIAL TEAMS</div><div class="row"><button class="btn secondary" data-special="punt">Punt</button>'+(room.down===4?'<button class="btn secondary" data-special="fieldGoal">Field goal</button>':'')+'</div><p class="hint">Punt any down. Field goal on fourth down; roll all three distance dice.</p>':'');return '<div class="phase-title"><h2>'+(offense?'Your drive.':'Read the offense.')+'</h2><span class="clock">0:'+String(secs).padStart(2,'0')+'</span></div><p class="hint">'+(offense?'Choose the card your offense will run.':'Predict the play and set your defense.')+' Your card stays hidden until both players lock in.</p>'+plays;}
+function powerPhase(){const secs=Math.max(0,8-Math.floor((Date.now()-(room.powerStartedAt||Date.now()))/1000));const already=room.selectedPower;const ids=room.players[player].powers||[];const used=room.players[player].used||[];let eligible=ids.filter(id=>!used.includes(id)&&!already&&((id==='stuffed'&&player!==room.offense&&room.offensePlay.startsWith('Run'))||(id==='sack'&&player!==room.offense&&room.offensePlay==='Long Pass')||(id==='catch'&&player===room.offense&&room.offensePlay.includes('Pass'))));const passed=room.passed?.[player];return \`<div class="phase-title"><h2>Power play?</h2><span class="clock">0:\${String(secs).padStart(2,'0')}</span></div><div class="versus"><span>\${h(room.offensePlay)} <span class="vs">VS</span> \${h(room.defensePlay)}</span><span class="vs">REVEALED</span></div><p class="hint">The first power card played wins this down. It is used once this half.</p>\${already?\`<div class="wait"><b>\${h(POWERS.find(p=>p.id===already)?.name)} PLAYED</b><p class="hint">Both devices will resolve the same play.</p></div>\`:passed?\`<div class="wait"><b>PASS LOCKED IN</b><p class="hint">Waiting for the other player to react…</p></div>\`:\`<div class="powers">\${eligible.map(id=>{let p=POWERS.find(x=>x.id===id);return \`<button class="power" data-use="\${id}"><b>\${p.name}</b><small>\${p.detail}</small></button>\`}).join('')}</div><button class="btn secondary" id="passpower">No power card — resolve play</button>\`}\`}
+function rolling(){const dice=room.pendingDice||[];const labels={blue:'BLUE',red:'RED',yellow:'YELLOW',white:'PASSING',yac:'YAC'};return \`<div class="phase-title"><h2>Roll the dice</h2><span class="clock">SHARED ROLL</span></div><p class="hint">Tap each glowing die. One roll, visible to both players.</p><div class="rolls">\${dice.map(d=>{const v=room.rolls?.[d],display=v===undefined?'TAP TO ROLL':typeof v==='number'?\`\${v} YDS\`:String(v).toUpperCase();return \`<button class="die \${v===undefined?'canroll':'rolled'}" data-die="\${d}" \${v!==undefined?'disabled':''}><span class="face">\${h(display)}</span><small>\${labels[d]||d.toUpperCase()} DIE</small></button>\`}).join('')}</div>\`}
+function resultPanel(){let r=room.result||{};return \`<div class="result"><div class="result-tag">PLAY RESULT · \${h(room.players[room.offense].team)}</div><h1>\${h(r.headline||'PLAY COMPLETE')}</h1><p>\${h(r.note||\`\${r.yards>0?'Ball moves forward':r.yards<0?'Ball moves back':'Ball stays put'}\${r.yards?\` · \${Math.abs(r.yards)} yards\`:''}\`)}</p></div><button class="btn" id="next">\${room.phase==='over'?'Final score':'Call next play'}</button>\`}
+function game(){let inside='';if(room.phase==='playing')inside=selectPlay();else if(room.phase==='power')inside=powerPhase();else if(room.phase==='choice')inside=player===room.offense?\`<div class="phase-title"><h2>Take the points?</h2><span class="clock">YOUR CALL</span></div><p class="hint">This matchup gives offense a choice: bank 15 yards or risk the yellow die.</p><div class="row"><button class="btn" data-choice="15">Take 15</button><button class="btn secondary" data-choice="yellow">Roll yellow</button></div>\`:\`<div class="wait"><span class="spin">◌</span><b>OFFENSE HAS THE CHOICE</b><p class="hint">Take a guaranteed 15 yards or roll the yellow die.</p></div>\`;else if(room.phase==='rolling')inside=rolling();else if(room.phase==='result'||room.phase==='over')inside=resultPanel();else inside=\`<div class="wait"><span class="spin">◌</span><b>WAITING FOR GAME STATE</b></div>\`;
+app.innerHTML=shell(\`<section class="hero" style="margin:18px 0 10px"><div class="eyebrow">\${h(room.code)} · \${room.phase==='over'?'FINAL':\`QUARTER \${room.quarter}\`}</div><h1 style="font-size:43px">Drive <span>on.</span></h1></section>\${scoreboard()}<section class="panel">\${inside}</section>\${room.phase==='over'?\`<div class="panel"><h2>\${room.winner==='TIE'?'IT’S A TIE':\`\${h(room.players[room.winner]?.team)} WINS!\`}</h2><button class="btn ghost" id="home">Exit match</button></div>\`:''}<section class="panel"><div class="eyebrow">GAME FEED</div><div class="log">\${(room.log||[]).map(x=>\`<div>\${h(x.message)}</div>\`).join('')||'<div>Kickoff is almost here…</div>'}</div></section>\`);
+document.querySelectorAll('[data-play]').forEach(b=>b.onclick=async()=>{try{await api('pick',{play:b.dataset.play})}catch(e){toast(e.message)}});document.querySelectorAll('[data-special]').forEach(b=>b.onclick=async()=>{try{await api('special',{action:b.dataset.special})}catch(e){toast(e.message)}});document.querySelectorAll('[data-use]').forEach(b=>b.onclick=async()=>{try{await api('power',{id:b.dataset.use})}catch(e){toast(e.message)}});const pass=document.querySelector('#passpower');if(pass)pass.onclick=async()=>{try{await api('power',{id:null})}catch(e){toast(e.message)}};document.querySelectorAll('[data-die]').forEach(b=>b.onclick=async()=>{try{await api('roll',{die:b.dataset.die})}catch(e){toast(e.message)}});document.querySelectorAll('[data-choice]').forEach(b=>b.onclick=async()=>{try{await api('choose',{choice:b.dataset.choice})}catch(e){toast(e.message)}});const nx=document.querySelector('#next');if(nx)nx.onclick=async()=>{if(room.phase==='over')return;try{await api('next',{})}catch(e){toast(e.message)}};const home=document.querySelector('#home');if(home)home.onclick=()=>{localStorage.removeItem('cyberbowl-room');room=null;landing()};}
+function render(){if(!room)return landing();if(room.phase==='lobby')setup();else game()}
+async function poll(){if(polling||!room)return;polling=true;try{const r=await fetch(\`/api/state?code=\${encodeURIComponent(room.code)}&player=\${player}&v=\${room.version||0}\`);const d=await r.json();if(r.ok&&d.state&&d.state.version!==room.version){const local=room.players[player],fresh=d.state;if(fresh.phase==='lobby'&&!local.ready&&!fresh.players[player].ready){fresh.players[player].team=local.team;fresh.players[player].powers=local.powers}room=fresh;save();render()}}catch{}finally{polling=false}}
+if(saved){player=saved.player;fetch(\`/api/state?code=\${encodeURIComponent(saved.code)}&player=\${player}\`).then(r=>r.json()).then(d=>{if(d.state){room=d.state;render()}else landing()}).catch(landing)}else landing();setInterval(poll,900);setInterval(()=>{const c=document.querySelector('.clock');if(c&&room&&['playing','power'].includes(room.phase)){const total=room.phase==='playing'?20:8,start=room.phase==='playing'?room.pickStartedAt:room.powerStartedAt;let s=Math.max(0,total-Math.floor((Date.now()-(start||Date.now()))/1000));c.textContent=\`0:\${String(s).padStart(2,'0')}\`}},250);
+if('serviceWorker'in navigator)navigator.serviceWorker.register('/sw.js').catch(()=>{});
+</script></body></html>`;
+
+const MANIFEST={name:'CyberBowl',short_name:'CyberBowl',description:'A head-to-head retro football card battle',start_url:'/',display:'standalone',orientation:'portrait',background_color:'#07111f',theme_color:'#07111f',icons:[{src:'/icon.svg',sizes:'any',type:'image/svg+xml',purpose:'any maskable'}]};
+const SW=`const CACHE='cyberbowl-v1';self.addEventListener('install',e=>e.waitUntil(caches.open(CACHE).then(c=>c.addAll(['/','/manifest.webmanifest','/icon.svg']))));self.addEventListener('activate',e=>e.waitUntil(self.clients.claim()));self.addEventListener('fetch',e=>{if(e.request.method!=='GET'||new URL(e.request.url).pathname.startsWith('/api/'))return;e.respondWith(fetch(e.request).then(r=>{const c=r.clone();caches.open(CACHE).then(x=>x.put(e.request,c));return r}).catch(()=>caches.match(e.request).then(r=>r||caches.match('/'))))});`;
+const ICON=`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128"><rect width="128" height="128" rx="26" fill="#c8f169"/><path d="M22 32h84v64H22z" fill="#0b1723"/><path d="M28 42h72M28 56h72M28 70h72M28 84h72" stroke="#6fe6e1" stroke-width="3"/><path d="M58 49l20 15-20 15z" fill="#ff875d"/><circle cx="59" cy="64" r="3" fill="#f5f6eb"/></svg>`;
+export default {async fetch(request,env){const url=new URL(request.url);try{if(url.pathname.startsWith('/api/'))return await api(request,env,url);if(url.pathname==='/manifest.webmanifest')return new Response(JSON.stringify(MANIFEST),{headers:{'content-type':'application/manifest+json','cache-control':'public,max-age=3600'}});if(url.pathname==='/sw.js')return new Response(SW,{headers:{'content-type':'application/javascript','service-worker-allowed':'/','cache-control':'no-cache'}});if(url.pathname==='/icon.svg')return new Response(ICON,{headers:{'content-type':'image/svg+xml','cache-control':'public,max-age=86400'}});return new Response(HTML,{headers:{'content-type':'text/html; charset=utf-8','cache-control':'no-cache'}})}catch(e){return json({error:'The game server had a hiccup. Please retry.'},500)}}};

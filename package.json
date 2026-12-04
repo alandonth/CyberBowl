@@ -1,0 +1,16 @@
+{
+  "name": "cyberbowl",
+  "private": true,
+  "description": "A mobile-first, two-player retro football card game PWA",
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "db:create": "wrangler d1 create cyberbowl",
+    "db:migrate:local": "wrangler d1 migrations apply cyberbowl --local",
+    "db:migrate:remote": "wrangler d1 migrations apply cyberbowl --remote"
+  },
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  }
+}
