@@ -50,7 +50,7 @@ function moveSpot(s,yards){
   if(s.down>4){pushLog(s,`Turnover on downs · ${s.players[s.offense].team} stopped at ${fieldPosition(s.spot)}`);nextPossession(s,{onDowns:true});return 'TURNOVER ON DOWNS';}
   return yards>0?`GAIN OF ${yards}!`:yards<0?`LOSS OF ${Math.abs(yards)}!`:'NO GAIN!';
 }
-function nextPossession(s,{nextSpot=25,onDowns=false}={}){
+function nextPossession(s,{nextSpot=25,onDowns=false,receivingKick=false}={}){
   const previousQuarter=s.quarter;
   s.possession++;
   if(s.possession>=2){
@@ -58,7 +58,7 @@ function nextPossession(s,{nextSpot=25,onDowns=false}={}){
     if(s.quarter===4){s.phase='over';s.winner=s.score[0]===s.score[1]?'TIE':s.score[0]>s.score[1]?0:1;pushLog(s,'FINAL WHISTLE');return;}
     s.quarter++;
     if(s.quarter===3)s.players.forEach(p=>p.used=[]);
-    if(s.quarter===3||onDowns)s.offense=1-s.offense;
+    if(s.quarter===3||onDowns||receivingKick)s.offense=1-s.offense;
   }else s.offense=1-s.offense;
   // The spot is measured from the offense's own goal line.
   if(onDowns&&!(previousQuarter===2&&s.quarter===3))nextSpot=100-s.spot;
@@ -137,13 +137,13 @@ function settleDice(s){
   const vals=s.rolls,white=vals.white,yards=distanceTotal(vals);
   if(s.specialType==='fieldGoal'){
     s.specialType=null;
-    if(yards>100-s.spot){
+    if(yards>=100-s.spot){
       s.score[s.offense]+=3;
       pushLog(s,`FIELD GOAL · ${s.players[s.offense].team} +3`);
       finishPossessionWithResult(s,{headline:'FIELD GOAL!',yards:0,note:`${yards} yards on the dice · 3 points`});
     }else{
       pushLog(s,'FIELD GOAL MISSED');
-      finishPossessionWithResult(s,{headline:'NO GOOD!',yards:0,note:`${yards} yards on the dice · opponent takes over`},{nextSpot:100-s.spot});
+      finishPossessionWithResult(s,{headline:'NO GOOD!',yards:0,note:`${yards} yards on the dice · missed field goal`},{nextSpot:100-s.spot,receivingKick:true});
     }
     return;
   }
@@ -151,10 +151,14 @@ function settleDice(s){
     s.specialType=null;
     const landing=s.spot+yards,touchback=landing>=100;
     pushLog(s,`PUNT · ${yards} yards`);
-    finishPossessionWithResult(s,{
+    nextPossession(s,{nextSpot:touchback?25:100-landing,receivingKick:true});
+    const distance=touchback?`${yards}-yard punt reaches the goal line.`:`${yards}-yard punt lands at ${fieldPosition(landing)}.`;
+    const receiver=s.players[s.offense];
+    s.result={
       headline:touchback?'TOUCHBACK!':'PUNT AWAY',yards,
-      note:touchback?'Punt reaches the end zone · opponent starts at the 25.':`${yards}-yard punt · opponent takes over`
-    },{nextSpot:touchback?25:100-landing});
+      note:s.phase==='over'?distance:`${distance} ${receiver.team||receiver.name} starts at ${fieldPosition(s.spot)}.`
+    };
+    finishPlay(s);
     return;
   }
   if(s.selectedPower==='catch'&&vals.yac===undefined){
@@ -295,10 +299,9 @@ async function api(req,env,url){
     }
     if(url.pathname==='/api/special'){
       if(s.phase!=='playing'||player!==s.offense)return {error:'Only offense can call special teams.'};
-      if(body.action==='fieldGoal'&&s.down!==4)return {error:'Field goals are available on fourth down.'};
       if(!['fieldGoal','punt'].includes(body.action))return {error:'Unknown special teams call.'};
       s.matchup=null;
-      s.specialType=body.action;s.pendingDice=body.action==='fieldGoal'?['blue','red','yellow']:['blue','red','yellow'];s.rolls={};s.phase='rolling';pushLog(s,body.action==='punt'?'PUNT CALLED':'FIELD GOAL ATTEMPT');return;
+      s.specialType=body.action;s.pendingDice=['blue','red','yellow'];s.rolls={};s.phase='rolling';pushLog(s,body.action==='punt'?'PUNT CALLED':'FIELD GOAL ATTEMPT');return;
     }
     if(url.pathname==='/api/next'){
       if(s.phase!=='result')return {error:'The play is not finished yet.'};if(s.quarter>=4&&s.possession===0){s.phase='over';s.winner=s.score[0]===s.score[1]?'TIE':s.score[0]>s.score[1]?0:1;return;}s.phase='playing';s.matchup=null;s.diceReveal=null;s.result=null;s.picks={};s.selectedPower=null;s.pickStartedAt=Date.now();return;
@@ -393,8 +396,8 @@ function selectPlay(){
     ' to lock in.</p><div class="locked-card">'+playCard(PLAYS.indexOf(mine),!offense)+'</div></div>';
   const special=offense?'<div class="divider"></div><div class="eyebrow">SPECIAL TEAMS</div><div class="row">'+
     '<button class="btn secondary" data-special="punt">Punt</button>'+
-    (room.down===4?'<button class="btn secondary" data-special="fieldGoal">Field goal</button>':'')+
-    '</div><p class="hint">Punt any down. Field goal on fourth down. Both roll all three distance dice.</p>':'';
+    '<button class="btn secondary" data-special="fieldGoal">Field goal</button>'+
+    '</div><p class="hint">Punts and field goals roll all three distance dice.</p>':'';
   return header+'<p class="hint">Both cards stay hidden from the opponent until they lock in.</p><div class="play-grid">'+
     PLAYS.map((_,i)=>playCard(i,!offense,true)).join('')+'</div>'+special;
 }
