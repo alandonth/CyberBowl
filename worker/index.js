@@ -24,9 +24,20 @@ async function getRoom(env,code){
   if(env?.DB) { const row=await env.DB.prepare('SELECT state_json,version FROM matches WHERE code=?').bind(code).first(); if(!row)return null; const s=JSON.parse(row.state_json);s.version=row.version;return s; }
   return MEMORY.get(code)||null;
 }
-async function putRoom(env,s){
-  if(env?.DB){const v=s.version||1;await env.DB.prepare('INSERT INTO matches(code,state_json,version,updated_at) VALUES(?,?,?,?) ON CONFLICT(code) DO UPDATE SET state_json=excluded.state_json,version=excluded.version,updated_at=excluded.updated_at').bind(s.code,JSON.stringify(s),v,Date.now()).run();}
-  else MEMORY.set(s.code,structuredClone(s));
+async function insertRoom(env,s){
+  if(env?.DB){
+    const result=await env.DB.prepare('INSERT INTO matches(code,state_json,version,updated_at) VALUES(?,?,?,?) ON CONFLICT(code) DO NOTHING').bind(s.code,JSON.stringify(s),s.version,Date.now()).run();
+    return Boolean(result.meta?.changes);
+  }
+  if(MEMORY.has(s.code))return false;
+  MEMORY.set(s.code,structuredClone(s));
+  return true;
+}
+function kickoff(s){
+  s.phase='playing';
+  s.pickStartedAt=Date.now();
+  const first=s.quarterOpeners[0];
+  pushLog(s,`KICKOFF · ${s.players[first].team} opens Q1 and Q2. ${s.players[1-first].team} opens Q3 and Q4.`);
 }
 function playMatchup(s){
   const offense=PLAYS.indexOf(s.offensePlay),defense=PLAYS.indexOf(s.defensePlay);
@@ -254,10 +265,21 @@ async function api(req,env,url){
   if(req.method==='OPTIONS')return new Response(null,{status:204,headers:{'access-control-allow-origin':'*','access-control-allow-methods':'GET,POST,OPTIONS','access-control-allow-headers':'content-type'}});
   const body=req.method==='POST'?await req.json().catch(()=>({})):{};
   if(url.pathname==='/api/create'){
-    const s=freshState(body.name);let code;for(let i=0;i<5;i++){code=codegen();if(!await getRoom(env,code))break;}s.code=code;s.pickStartedAt=null;await putRoom(env,s);return json({code,player:0,state:s});
+    const s=freshState(body.name);
+    for(let i=0;i<5;i++){
+      s.code=codegen();
+      if(await insertRoom(env,s))return json({code:s.code,player:0,state:visibleState(s,0)});
+    }
+    return json({error:'Could not reserve a match code. Try creating the match again.'},503);
   }
   if(url.pathname==='/api/join'){
-    const code=String(body.code||'').toUpperCase().replace(/[^A-Z0-9]/g,'').slice(0,5),s=await getRoom(env,code);if(!s)return json({error:'That game code was not found.'},404);if(s.players[1].name)return json({error:'That game already has two players.'},409);s.players[1]={id:'p2',name:cleanName(body.name),team:'',powers:[],ready:false};s.version=(s.version||1)+1;await putRoom(env,s);return json({code,player:1,state:s});
+    const code=String(body.code||'').toUpperCase().replace(/[^A-Z0-9]/g,'').slice(0,5);
+    const joined=await mutate(env,code,s=>{
+      if(s.players[1].name||s.phase!=='lobby')return {error:'That game already has two players.',status:409};
+      s.players[1]={id:'p2',name:cleanName(body.name),team:'',powers:[],ready:false};
+      s.phase='coinToss';
+    });
+    return joined.error?json({error:joined.error},joined.status):json({code,player:1,state:visibleState(joined.state,1)});
   }
   if(url.pathname==='/api/state'){
     const code=url.searchParams.get('code')||'',player=Number(url.searchParams.get('player'));let s=await getRoom(env,code);if(!s)return json({error:'Game code not found.'},404);
@@ -307,22 +329,27 @@ async function api(req,env,url){
     }
     if(url.pathname==='/api/setup'){
       if(s.phase!=='lobby')return {error:'The game has already started.'};
+      if(!s.players[1].name)return {error:'Wait for the other player to join.'};
       const team=TEAMS.includes(body.team)?body.team:null,powers=Array.isArray(body.powers)?body.powers.filter(x=>POWERS.some(p=>p.id===x)).slice(0,2):[];
       if(!team||powers.length!==2)return {error:'Choose a team and exactly two power cards.'};
       if(s.players[1-player].team===team)return {error:'Each player needs a different team.'};
       s.players[player].team=team;s.players[player].powers=powers;s.players[player].ready=true;
-      if(s.players.every(p=>p.ready))s.phase='coinToss';
+      if(s.players.every(p=>p.ready)){
+        if(s.quarterOpeners)kickoff(s);
+        else s.phase='coinToss';
+      }
       return;
     }
     if(url.pathname==='/api/toss'){
-      if(s.phase!=='coinToss'||s.coinToss)return {error:'The coin toss is closed.'};
       if(player!==1)return {error:'The joining player calls the toss.'};
+      if(s.phase==='coinToss'&&s.coinToss&&s.coinToss.call===body.call)return {unchanged:true};
+      if(s.phase!=='coinToss'||s.coinToss)return {error:'The coin toss is closed.'};
       const call=body.call;
       if(!['heads','tails'].includes(call))return {error:'Call heads or tails.'};
       const face=Math.random()<0.5?'heads':'tails';
       const winner=face===call?1:0;
       s.coinToss={caller:player,call,face,winner};
-      pushLog(s,`COIN TOSS · ${s.players[player].team} called ${call}. ${face.toUpperCase()} · ${s.players[winner].team} wins the toss.`);
+      pushLog(s,`COIN TOSS · ${s.players[player].name} called ${call}. ${face.toUpperCase()} · ${s.players[winner].name} wins the toss.`);
       return;
     }
     if(url.pathname==='/api/toss-choice'){
@@ -334,9 +361,9 @@ async function api(req,env,url){
       s.coinToss.choice=choice;
       s.quarterOpeners=[first,first,1-first,1-first];
       s.offense=s.quarterOpeners[0];
-      s.phase='playing';
-      s.pickStartedAt=Date.now();
-      pushLog(s,`KICKOFF · ${s.players[first].team} opens Q1 and Q2. ${s.players[1-first].team} opens Q3 and Q4.`);
+      pushLog(s,`COIN TOSS · ${s.players[player].name} ${choice==='receive'?'chose to receive in the first half':'deferred to the second half'}.`);
+      if(s.players.every(p=>p.ready))kickoff(s);
+      else s.phase='lobby';
       return;
     }
     if(url.pathname==='/api/pick'){
@@ -462,7 +489,7 @@ button.play-card[aria-pressed="true"]{outline:2px solid var(--lime);outline-offs
 </style></head><body><main id="app"></main><script>
 const POWERS=${JSON.stringify(POWERS)},TEAMS=${JSON.stringify(TEAMS)},PLAYS=${JSON.stringify(PLAYS)},MATRIX=${JSON.stringify(MATRIX)};
 ${PLAY_ART_SCRIPT}
-let room=null,player=0,busy=false,polling=false,timer=null,toastTimer=null,forfeiting=false,playDraft=null,transitioning=false;
+let room=null,player=0,busy=false,polling=false,pollFailures=0,toastTimer=null,forfeiting=false,playDraft=null,transitioning=false;
 const PICK_WINDOW_MS=${PICK_WINDOW_MS};
 const app=document.querySelector('#app'),saved=JSON.parse(localStorage.getItem('cyberbowl-room')||'null');
 const h=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -470,12 +497,23 @@ const api=async(path,body)=>{const r=await fetch('/api/'+path,{method:'POST',hea
 function toast(msg){let n=document.querySelector('.toast');if(n)n.remove();n=document.createElement('div');n.className='toast';n.textContent=msg;document.body.append(n);clearTimeout(toastTimer);toastTimer=setTimeout(()=>n.remove(),2300)}
 function shell(content){return \`<header class="top"><div class="brand"><div class="brand-mark">CB</div><div class="brand-name">CYBERBOWL<small>8-BIT FOOTBALL · 1.0</small></div></div><div class="status">● LIVE MATCH</div></header>\${content}<footer class="foot">TWO PLAYERS · ONE FIELD · NO HUDDLE TOO LONG</footer>\`}
 function landing(message=''){app.innerHTML=shell(\`\${message?\`<p class="panel" role="status">\${h(message)}</p>\`:''}<section class="hero"><div class="eyebrow">PICK YOUR PLAY. BEAT THE CLOCK.</div><h1>Call the<br><span>shot.</span></h1><p>Retro football strategy. Secret play cards. Big dice drama. Bring a friend into the game with one code.</p></section><section class="panel"><h2>Start a new match</h2><input class="field" id="name" maxlength="18" placeholder="Your player name" autocomplete="nickname"><button class="btn" id="create">Create game &amp; get a code</button><p class="hint">No account needed. Your friend joins with your 5-character code.</p></section><section class="panel"><h2>Join a match</h2><input class="field" id="joinname" maxlength="18" placeholder="Your player name" autocomplete="nickname"><input class="field" id="joincode" maxlength="5" placeholder="GAME CODE" style="text-transform:uppercase;letter-spacing:4px"><button class="btn secondary" id="join">Join the game</button></section>\`);
-document.querySelector('#create').onclick=async()=>{try{busy=true;const r=await fetch('/api/create',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({name:document.querySelector('#name').value})});const d=await r.json();player=d.player;room=d.state;save();render()}catch(e){toast(e.message)}finally{busy=false}};
+document.querySelector('#create').onclick=async()=>{try{busy=true;const r=await fetch('/api/create',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({name:document.querySelector('#name').value})});const d=await r.json();if(!r.ok)throw Error(d.error);player=d.player;room=d.state;save();render()}catch(e){toast(e.message)}finally{busy=false}};
 document.querySelector('#join').onclick=async()=>{try{const r=await fetch('/api/join',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({name:document.querySelector('#joinname').value,code:document.querySelector('#joincode').value})});const d=await r.json();if(!r.ok)throw Error(d.error);room=d.state;player=d.player;save();render()}catch(e){toast(e.message)}};
 }
 function save(){localStorage.setItem('cyberbowl-room',JSON.stringify({code:room.code,player}))}
-function selectedSetup(){const me=room.players[player];return \`<section class="panel"><div class="eyebrow">GAME \${h(room.code)}</div><div class="codebox"><div><div class="hint">INVITE CODE</div><div class="code">\${h(room.code)}</div></div><button class="btn ghost" id="share" style="width:auto;min-height:40px;padding:9px 12px;font-size:14px">Share</button></div><h2>Choose your team</h2><p class="hint">City teams only. Your opponent will choose a different team.</p><div class="team-grid">\${TEAMS.map(t=>\`<button class="team \${me.team===t?'selected':''}" data-team="\${h(t)}">\${h(t)}</button>\`).join('')}</div><div class="divider"></div><h2>Pick two power cards</h2><p class="hint">Choose 2 of 3. A card is used once per half.</p><div class="powers">\${POWERS.map(p=>\`<button class="power \${me.powers.includes(p.id)?'selected':''}" data-power="\${p.id}"><b>\${p.name}</b><small>\${p.detail}</small></button>\`).join('')}</div><button class="btn" id="ready" \${me.ready?'disabled':''}>\${me.ready?'You are ready ✓':'Lock in team & powers'}</button><div class="divider"></div>\${room.players.map((p,i)=>\`<div class="versus"><span>\${h(p.name||'Waiting for opponent')}</span><span class="vs">\${p.ready?\`READY · \${h(p.team)}\`:'CHOOSING…'}</span></div>\`).join('')}<p class="hint">\${room.players[1].name?'Both players lock in to kick off.':'Share the code, then choose your team while your opponent joins.'}</p><button class="btn ghost" id="leave">Leave match</button></section>\`}
-function setup(){app.innerHTML=shell(\`<section class="hero" style="margin-top:23px"><div class="eyebrow">HEAD-TO-HEAD · INVITE ONLY</div><h1>Pick your<br><span>side.</span></h1><p>Choose your city and lock in two power plays before kickoff.</p></section>\${selectedSetup()}\`);document.querySelector('#share').onclick=async()=>{const url=location.href;try{if(navigator.share)await navigator.share({title:'Join my CyberBowl',text:\`Join my game with code \${room.code}\`,url});else{await navigator.clipboard.writeText(\`Join my CyberBowl: \${room.code} · \${url}\`);toast('Invite copied to clipboard')}}catch{}};document.querySelectorAll('[data-team]').forEach(b=>b.onclick=()=>{room.players[player].team=b.dataset.team;render()});document.querySelectorAll('[data-power]').forEach(b=>b.onclick=()=>{let a=room.players[player].powers||[],id=b.dataset.power;if(a.includes(id))a=a.filter(x=>x!==id);else if(a.length<2)a=[...a,id];else toast('Choose exactly two cards');room.players[player].powers=a;render()});document.querySelector('#ready').onclick=async()=>{try{if(!room.players[player].team||room.players[player].powers.length!==2)return toast('Choose a team and two power cards first');await api('setup',{team:room.players[player].team,powers:room.players[player].powers})}catch(e){toast(e.message)}};document.querySelector('#leave').onclick=()=>{localStorage.removeItem('cyberbowl-room');room=null;landing()}}
+function inviteBox(){return \`<div class="eyebrow">GAME \${h(room.code)}</div><div class="codebox"><div><div class="hint">INVITE CODE</div><div class="code">\${h(room.code)}</div></div><button class="btn ghost" id="share" style="width:auto;min-height:40px;padding:9px 12px;font-size:14px">Share</button></div>\`}
+function selectedSetup(){const me=room.players[player];return \`<section class="panel">\${inviteBox()}<h2>Choose your team</h2><p class="hint">City teams only. Your opponent will choose a different team.</p><div class="team-grid">\${TEAMS.map(t=>\`<button class="team \${me.team===t?'selected':''}" data-team="\${h(t)}">\${h(t)}</button>\`).join('')}</div><div class="divider"></div><h2>Pick two power cards</h2><p class="hint">Choose 2 of 3. A card is used once per half.</p><div class="powers">\${POWERS.map(p=>\`<button class="power \${me.powers.includes(p.id)?'selected':''}" data-power="\${p.id}"><b>\${p.name}</b><small>\${p.detail}</small></button>\`).join('')}</div><button class="btn" id="ready" \${me.ready?'disabled':''}>\${me.ready?'You are ready ✓':'Lock in team & powers'}</button><div class="divider"></div>\${room.players.map((p,i)=>\`<div class="versus"><span>\${h(p.name||'Waiting for opponent')}</span><span class="vs">\${p.ready?\`READY · \${h(p.team)}\`:'CHOOSING…'}</span></div>\`).join('')}<p class="hint">\${room.players[1].name?'Both players lock in to kick off.':'Share the code to start the coin toss when your opponent joins.'}</p><button class="btn ghost" id="leave">Leave match</button></section>\`}
+function setupTossSummary(){
+  const toss=room.coinToss;
+  if(!toss?.choice)return '';
+  const first=room.quarterOpeners[0];
+  return '<section class="panel"><h2>Coin toss result</h2><p class="hint">'+h(room.players[toss.caller].name)+' called '+h(toss.call)+
+    '. The coin landed '+h(toss.face)+'. '+h(room.players[toss.winner].name)+
+    (toss.choice==='receive'?' chose to receive in the first half.':' deferred to the second half.')+'</p><p class="hint">'+
+    h(room.players[first].name)+' opens Q1 and Q2. '+h(room.players[1-first].name)+' opens Q3 and Q4.</p></section>';
+}
+function setup(){const joined=Boolean(room.players[1].name);app.innerHTML=shell(joined?\`<section class="hero" style="margin-top:23px"><div class="eyebrow">HEAD-TO-HEAD · INVITE ONLY</div><h1>Pick your<br><span>side.</span></h1><p>Choose your city and two power cards before kickoff.</p></section>\${setupTossSummary()}\${selectedSetup()}\`:'<section class="panel"><h2>Invite the away player</h2>'+inviteBox()+
+    '<p class="hint">The coin toss starts when they join.</p><button class="btn ghost" id="leave">Leave match</button></section>');document.querySelector('#share').onclick=async()=>{const url=location.href;try{if(navigator.share)await navigator.share({title:'Join my CyberBowl',text:\`Join my game with code \${room.code}\`,url});else{await navigator.clipboard.writeText(\`Join my CyberBowl: \${room.code} · \${url}\`);toast('Invite copied to clipboard')}}catch{}};document.querySelector('#leave').onclick=()=>exitMatch();if(!joined)return;document.querySelectorAll('[data-team]').forEach(b=>b.onclick=()=>{room.players[player].team=b.dataset.team;render()});document.querySelectorAll('[data-power]').forEach(b=>b.onclick=()=>{let a=room.players[player].powers||[],id=b.dataset.power;if(a.includes(id))a=a.filter(x=>x!==id);else if(a.length<2)a=[...a,id];else toast('Choose exactly two cards');room.players[player].powers=a;render()});document.querySelector('#ready').onclick=async()=>{try{if(!room.players[player].team||room.players[player].powers.length!==2)return toast('Choose a team and two power cards first');await api('setup',{team:room.players[player].team,powers:room.players[player].powers})}catch(e){toast(e.message)}}}
 function scoreboard(){const a=room.players[0],b=room.players[1],off=room.players[room.offense],movingRight=room.offense===0,pct=Math.max(0,Math.min(100,movingRight?room.spot:100-room.spot));return \`<section class="scoreboard"><div class="scoretop"><span>QUARTER \${room.quarter}</span><span>POSSESSION \${room.possession+1} / 2</span></div><div class="scores"><div class="club \${room.offense===0?'off':''}">\${h(a.team||a.name)}<strong>\${room.score[0]}</strong></div><div class="dash">:</div><div class="club \${room.offense===1?'off':''}">\${h(b.team||b.name)}<strong>\${room.score[1]}</strong></div></div><div class="fieldbar"><div class="ball" style="left:\${pct}%"></div></div><div class="endlabels"><span>\${movingRight?'OWN GOAL':'GOAL LINE'}</span><span>50 YD</span><span>\${movingRight?'GOAL LINE':'OWN GOAL'}</span></div><div class="game-meta"><div class="metric"><small>DOWN</small><b>\${['','1ST','2ND','3RD','4TH'][room.down]||'1ST'}</b></div><div class="metric"><small>TO GO</small><b>\${Math.max(0,room.firstDown-room.spot)} YDS</b></div><div class="metric metric-spot"><small>AT THE</small><b>\${h(room.fieldPosition)}</b></div></div><div class="versus"><span>\${h(off.team)} has the ball</span><span class="vs">\${h(room.players[1-room.offense].team)} ON D</span></div></section>\`}
 function dieIcon(die){
   const name=die==='white'?'Passing':die[0].toUpperCase()+die.slice(1);
@@ -596,6 +634,7 @@ function rolling(){
 function exitMatch(message=''){
   localStorage.removeItem('cyberbowl-room');
   room=null;
+  pollFailures=0;
   landing(message);
 }
 async function forfeitMatch(){
@@ -633,7 +672,7 @@ function playAnimationPanel(){
     '<div class="resolution-sprite">'+sprite+'</div></div></div></div>';
 }
 function resultPanel(){let r=room.result||{};return \`<div class="result"><div class="result-tag">\${room.phase==='over'?'FINAL RESULT':'PLAY RESULT'}</div><h1>\${h(r.headline||'PLAY COMPLETE')}</h1><p>\${h(r.note||\`\${r.yards>0?'Ball moves forward':r.yards<0?'Ball moves back':'Ball stays put'}\${r.yards?\` · \${Math.abs(r.yards)} yards\`:''}\`)}</p></div>\${nextPlayControls()}\`}
-function game(){let inside='';if(room.phase==='playing')inside=selectPlay();else if(room.phase==='power')inside=powerPhase();else if(room.phase==='choice')inside=player===room.offense?\`<div class="phase-title"><h2>Take the points?</h2><span class="clock">YOUR CALL</span></div><p class="hint">This matchup gives offense a choice: bank 15 yards or risk the yellow die.</p><div class="row"><button class="btn" data-choice="15">Take 15 yards</button><button class="btn secondary" data-choice="yellow">\${dieIcon("yellow")} Roll yellow</button></div>\`:\`<div class="wait"><span class="spin">◌</span><b>OFFENSE HAS THE CHOICE</b><p class="hint">Take a guaranteed 15 yards or roll the yellow die.</p></div>\`;else if(room.phase==='rolling')inside=rolling();else if(room.phase==='diceReveal')inside=diceRecap();else if(room.phase==='animating')inside=playAnimationPanel()+(room.diceReveal?diceRecap():'');else if(room.phase==='result'||room.phase==='over')inside=resultPanel();else inside=\`<div class="wait"><span class="spin">◌</span><b>WAITING FOR GAME STATE</b></div>\`;
+function game(){let inside='';if(room.phase==='playing')inside=selectPlay();else if(room.phase==='power')inside=powerPhase();else if(room.phase==='choice')inside=player===room.offense?\`<div class="phase-title"><h2>Take the points?</h2><span class="clock">YOUR CALL</span></div><p class="hint">This matchup gives offense a choice: bank 15 yards or risk the yellow die.</p><div class="row"><button class="btn" data-choice="15">Take 15 yards</button><button class="btn secondary" data-choice="yellow">\${dieIcon("yellow")} Roll yellow</button></div>\`:\`<div class="wait"><span class="spin">◌</span><b>OFFENSE HAS THE CHOICE</b><p class="hint">Take a guaranteed 15 yards or roll the yellow die.</p></div>\`;else if(room.phase==='rolling')inside=rolling();else if(room.phase==='diceReveal')inside=diceRecap();else if(room.phase==='animating')inside=playAnimationPanel()+(room.diceReveal?diceRecap():'');else if(room.phase==='result'||room.phase==='over')inside=resultPanel();
 app.innerHTML=shell(\`<section class="hero" style="margin:18px 0 10px"><div class="eyebrow">\${h(room.code)} · \${room.phase==='over'?'FINAL':\`QUARTER \${room.quarter}\`}</div><h1 style="font-size:43px">Drive <span>on.</span></h1></section>\${scoreboard()}\${revealPanel()}\${room.diceReveal&&!['diceReveal','animating'].includes(room.phase)?\`<section class="panel">\${diceRecap()}</section>\`: ''}<section class="panel">\${inside}</section>\${room.phase==='over'?\`<div class="panel"><h2>\${room.winner==='TIE'?'IT’S A TIE':\`\${h(room.players[room.winner]?.team)} WINS!\`}</h2><button class="btn ghost" id="home">Exit match</button></div>\`:\`<button class="btn ghost" id="forfeit" \${forfeiting?'disabled':''}>Forfeit and exit</button>\`}<section class="panel"><div class="eyebrow">GAME FEED</div><div class="log">\${(room.log||[]).map(x=>\`<div>\${h(x.message)}</div>\`).join('')||'<div>Kickoff is almost here…</div>'}</div></section>\`);
 document.querySelectorAll('[data-art]').forEach(canvas=>drawPlayArt(canvas,Number(canvas.dataset.art),canvas.dataset.defense==='true'));
 const selectionCode=room.code,selectionStart=room.pickStartedAt;
@@ -689,9 +728,66 @@ function coinTossScreen(){
   bind('[data-toss-choice]','toss-choice','choice','tossChoice');
   document.querySelector('#forfeit').onclick=forfeitMatch;
 }
-function render(){if(!room)return landing();if(room.phase==='lobby')setup();else if(room.phase==='coinToss')coinTossScreen();else game()}
-async function poll(){if(polling||!room)return;polling=true;try{const r=await fetch(\`/api/state?code=\${encodeURIComponent(room.code)}&player=\${player}&v=\${room.version||0}\`);const d=await r.json();if(r.ok&&room&&d.state?.code===room.code&&d.state.version>room.version){const local=room.players[player],fresh=d.state;if(fresh.phase==='lobby'&&!local.ready&&!fresh.players[player].ready){fresh.players[player].team=local.team;fresh.players[player].powers=local.powers}room=fresh;save();render()}}catch{}finally{polling=false}}
-if(saved){player=saved.player;fetch(\`/api/state?code=\${encodeURIComponent(saved.code)}&player=\${player}\`).then(r=>r.json()).then(d=>{if(d.state){room=d.state;render()}else landing()}).catch(landing)}else landing();setInterval(poll,900);setInterval(()=>{const c=document.querySelector('.clock');if(c&&room&&['playing','power'].includes(room.phase)){const total=room.phase==='playing'?PICK_WINDOW_MS/1000:8,start=room.phase==='playing'?room.pickStartedAt:room.powerStartedAt;let s=Math.max(0,total-Math.floor((Date.now()-(start||Date.now()))/1000));c.textContent=\`0:\${String(s).padStart(2,'0')}\`;if(room.phase==='playing'&&s===0)updatePlayControls()}},250);
+function matchRecovery(session,message){
+  app.innerHTML=shell('<section class="panel"><h2>Couldn’t load match</h2><p class="hint" role="alert">'+h(message)+
+    '</p><div class="row"><button class="btn" id="retry-match">Retry connection</button><button class="btn secondary" id="match-home">Back to home</button></div></section>');
+  document.querySelector('#retry-match').onclick=()=>resumeMatch(session);
+  document.querySelector('#match-home').onclick=()=>exitMatch();
+}
+function render(){
+  if(!room)return landing();
+  if(room.phase==='lobby')setup();
+  else if(room.phase==='coinToss')coinTossScreen();
+  else if(['playing','power','choice','rolling','diceReveal','animating','result','over'].includes(room.phase))game();
+  else matchRecovery({code:room.code,player},'The match returned an unrecognized phase. Retry, or go home and check the code.');
+}
+async function readMatch({code,player}){
+  const r=await fetch('/api/state?code='+encodeURIComponent(code)+'&player='+player,{signal:AbortSignal.timeout(6000)});
+  if(r.status===404)throw Error('This match code was not found. Check the code or start a new game.');
+  if(!r.ok)throw Error('The game server couldn’t load this match. Check your connection and retry.');
+  const {state}=await r.json();
+  if(state?.code!==code||!state.players?.[player]?.name)throw Error('Your player slot could not be loaded. Check the game code and retry.');
+  return state;
+}
+async function resumeMatch(session){
+  if(polling)return;
+  polling=true;
+  app.innerHTML=shell('<section class="panel"><p role="status">Connecting to your match…</p></section>');
+  try{
+    const state=await readMatch(session);
+    room=state;
+    player=session.player;
+    pollFailures=0;
+    render();
+  }catch(e){
+    room=null;
+    matchRecovery(session,e.name==='TimeoutError'?'The connection timed out. Check your connection and retry.':e.message);
+  }finally{polling=false;}
+}
+async function poll(){
+  if(polling||!room)return;
+  polling=true;
+  const session={code:room.code,player};
+  try{
+    const fresh=await readMatch(session);
+    if(room?.code!==session.code||player!==session.player)return;
+    const recovered=pollFailures>=3;
+    pollFailures=0;
+    if(fresh.version>room.version||recovered){
+      const local=room.players[player];
+      if(fresh.phase==='lobby'&&room.phase==='lobby'&&!local.ready&&!fresh.players[player].ready){
+        fresh.players[player].team=local.team;fresh.players[player].powers=local.powers;
+      }
+      room=fresh;save();render();
+    }
+  }catch{
+    if(room?.code===session.code&&++pollFailures===3){
+      matchRecovery(session,'The connection to this match was lost. Check your connection and retry.');
+    }
+  }finally{polling=false;}
+}
+if(saved)resumeMatch(saved);else landing();
+setInterval(poll,900);setInterval(()=>{const c=document.querySelector('.clock');if(c&&room&&['playing','power'].includes(room.phase)){const total=room.phase==='playing'?PICK_WINDOW_MS/1000:8,start=room.phase==='playing'?room.pickStartedAt:room.powerStartedAt;let s=Math.max(0,total-Math.floor((Date.now()-(start||Date.now()))/1000));c.textContent=\`0:\${String(s).padStart(2,'0')}\`;if(room.phase==='playing'&&s===0)updatePlayControls()}},250);
 if('serviceWorker'in navigator)navigator.serviceWorker.register('/sw.js').catch(()=>{});
 </script></body></html>`;
 
