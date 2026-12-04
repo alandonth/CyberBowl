@@ -392,14 +392,14 @@ function selectPlay(){
   const secs=Math.max(0,20-Math.floor((Date.now()-(room.pickStartedAt||Date.now()))/1000));
   const header='<div class="phase-title"><h2>'+(offense?'Choose an offense card':'Choose a defense card')+
     '</h2><span class="clock">0:'+String(secs).padStart(2,'0')+'</span></div>';
-  if(mine)return header+'<div class="wait"><b>PLAY LOCKED IN</b><p class="hint">Waiting for '+h(room.players[1-player].name)+
-    ' to lock in.</p><div class="locked-card">'+playCard(PLAYS.indexOf(mine),!offense)+'</div></div>';
-  const special=offense?'<div class="divider"></div><div class="eyebrow">SPECIAL TEAMS</div><div class="row">'+
+  const special=offense?'<div class="eyebrow">SPECIAL TEAMS</div><div class="row">'+
     '<button class="btn secondary" data-special="punt">Punt</button>'+
     '<button class="btn secondary" data-special="fieldGoal">Field goal</button>'+
     '</div><p class="hint">Punts and field goals roll all three distance dice.</p>':'';
-  return header+'<p class="hint">Both cards stay hidden from the opponent until they lock in.</p><div class="play-grid">'+
-    PLAYS.map((_,i)=>playCard(i,!offense,true)).join('')+'</div>'+special;
+  if(mine)return header+special+'<div class="wait"><b>PLAY LOCKED IN</b><p class="hint">Waiting for '+h(room.players[1-player].name)+
+    ' to lock in.</p><div class="locked-card">'+playCard(PLAYS.indexOf(mine),!offense)+'</div></div>';
+  return header+special+'<p class="hint">Both cards stay hidden from the opponent until they lock in.</p><div class="play-grid">'+
+    PLAYS.map((_,i)=>playCard(i,!offense,true)).join('')+'</div>';
 }
 function powerPhase(){
   const secs=Math.max(0,8-Math.floor((Date.now()-(room.powerStartedAt||Date.now()))/1000));
