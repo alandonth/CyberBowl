@@ -115,7 +115,11 @@ function applyYards(s,yards,note=''){
   s.result={headline,yards,note,spot:s.spot,down:s.down};finishPlay(s);
 }
 function finishPlay(s){
-  if(s.phase!=='over')s.phase='result';
+  if(s.phase!=='over'){
+    s.phase='result';
+    s.resultId=s.version+1;
+    s.nextReady=[false,false];
+  }
   s.pendingDice=[];s.rolls={};s.picks={};s.offensePlay=null;s.defensePlay=null;s.selectedPower=null;s.completedPass=null;s.powerStartedAt=null;s.pickStartedAt=null;
 }
 const DICE_REVEAL_MS = 2200;
@@ -308,7 +312,18 @@ async function api(req,env,url){
       s.specialType=body.action;s.pendingDice=['blue','red','yellow'];s.rolls={};s.phase='rolling';pushLog(s,body.action==='punt'?'PUNT CALLED':'FIELD GOAL ATTEMPT');return;
     }
     if(url.pathname==='/api/next'){
-      if(s.phase!=='result'||(body.version!==undefined&&body.version!==s.version))return {error:'This result is no longer active.'};if(s.quarter>=4&&s.possession===0){s.phase='over';s.winner=s.score[0]===s.score[1]?'TIE':s.score[0]>s.score[1]?0:1;return;}s.phase='playing';s.matchup=null;s.diceReveal=null;s.result=null;s.picks={};s.selectedPower=null;s.pickStartedAt=Date.now();return;
+      const resultId=s.resultId??s.version;
+      if(s.phase!=='result'||(body.resultId!==undefined&&body.resultId!==resultId)||
+        (body.resultId===undefined&&body.version!==undefined&&body.version!==s.version))return {error:'This result is no longer active.'};
+      if(s.nextReady?.[player])return {unchanged:true};
+      s.resultId=resultId;
+      s.nextReady=s.nextReady??[false,false];
+      s.nextReady[player]=true;
+      if(!s.nextReady.every(Boolean))return;
+
+      if(s.quarter>=4&&s.possession===0){s.phase='over';s.winner=s.score[0]===s.score[1]?'TIE':s.score[0]>s.score[1]?0:1;return;}
+      s.phase='playing';s.matchup=null;s.diceReveal=null;s.result=null;s.picks={};s.selectedPower=null;s.pickStartedAt=Date.now();
+      return;
     }
     return {error:'Unknown action.',status:404};
   });
@@ -427,7 +442,7 @@ async function playTransition(path,body){
     transitioning=false;
     updatePlayControls();
     const nextButton=document.querySelector('#next');
-    if(nextButton)nextButton.disabled=false;
+    if(nextButton)nextButton.disabled=Boolean(room.nextReady?.[player]);
   }
 }
 function selectPlay(){
@@ -496,7 +511,13 @@ async function forfeitMatch(){
     if(currentButton)currentButton.disabled=false;
   }
 }
-function resultPanel(){let r=room.result||{};return \`<div class="result"><div class="result-tag">\${room.phase==='over'?'FINAL RESULT':'PLAY RESULT'}</div><h1>\${h(r.headline||'PLAY COMPLETE')}</h1><p>\${h(r.note||\`\${r.yards>0?'Ball moves forward':r.yards<0?'Ball moves back':'Ball stays put'}\${r.yards?\` · \${Math.abs(r.yards)} yards\`:''}\`)}</p></div>\${room.phase==='over'?'':'<button class="btn" id="next">Call next play</button>'}\`}
+function nextPlayControls(){
+  if(room.phase!=='result')return '';
+  const statuses=room.players.map((team,index)=>room.nextReady?.[index]?h(team.name)+': Ready':'Waiting for '+h(team.name));
+  return '<div class="versus" role="status">'+statuses.map(status=>'<span>'+status+'</span>').join('')+
+    '</div><button class="btn" id="next" '+(room.nextReady?.[player]?'disabled':'')+'>Call Next Play</button>';
+}
+function resultPanel(){let r=room.result||{};return \`<div class="result"><div class="result-tag">\${room.phase==='over'?'FINAL RESULT':'PLAY RESULT'}</div><h1>\${h(r.headline||'PLAY COMPLETE')}</h1><p>\${h(r.note||\`\${r.yards>0?'Ball moves forward':r.yards<0?'Ball moves back':'Ball stays put'}\${r.yards?\` · \${Math.abs(r.yards)} yards\`:''}\`)}</p></div>\${nextPlayControls()}\`}
 function game(){let inside='';if(room.phase==='playing')inside=selectPlay();else if(room.phase==='power')inside=powerPhase();else if(room.phase==='choice')inside=player===room.offense?\`<div class="phase-title"><h2>Take the points?</h2><span class="clock">YOUR CALL</span></div><p class="hint">This matchup gives offense a choice: bank 15 yards or risk the yellow die.</p><div class="row"><button class="btn" data-choice="15">Take 15 yards</button><button class="btn secondary" data-choice="yellow">\${dieIcon("yellow")} Roll yellow</button></div>\`:\`<div class="wait"><span class="spin">◌</span><b>OFFENSE HAS THE CHOICE</b><p class="hint">Take a guaranteed 15 yards or roll the yellow die.</p></div>\`;else if(room.phase==='rolling')inside=rolling();else if(room.phase==='diceReveal')inside=diceRecap();else if(room.phase==='result'||room.phase==='over')inside=resultPanel();else inside=\`<div class="wait"><span class="spin">◌</span><b>WAITING FOR GAME STATE</b></div>\`;
 app.innerHTML=shell(\`<section class="hero" style="margin:18px 0 10px"><div class="eyebrow">\${h(room.code)} · \${room.phase==='over'?'FINAL':\`QUARTER \${room.quarter}\`}</div><h1 style="font-size:43px">Drive <span>on.</span></h1></section>\${scoreboard()}\${revealPanel()}\${room.diceReveal&&room.phase!=='diceReveal'?\`<section class="panel">\${diceRecap()}</section>\`: ''}<section class="panel">\${inside}</section>\${room.phase==='over'?\`<div class="panel"><h2>\${room.winner==='TIE'?'IT’S A TIE':\`\${h(room.players[room.winner]?.team)} WINS!\`}</h2><button class="btn ghost" id="home">Exit match</button></div>\`:\`<button class="btn ghost" id="forfeit" \${forfeiting?'disabled':''}>Forfeit and exit</button>\`}<section class="panel"><div class="eyebrow">GAME FEED</div><div class="log">\${(room.log||[]).map(x=>\`<div>\${h(x.message)}</div>\`).join('')||'<div>Kickoff is almost here…</div>'}</div></section>\`);
 document.querySelectorAll('[data-art]').forEach(canvas=>drawPlayArt(canvas,Number(canvas.dataset.art),canvas.dataset.defense==='true'));
@@ -518,13 +539,15 @@ document.querySelectorAll('[data-special]').forEach(button=>button.onclick=()=>{
 });
 updatePlayControls();
 document.querySelectorAll('[data-use]').forEach(b=>b.onclick=async()=>{try{await api('power',{id:b.dataset.use,powerStartedAt:room.powerStartedAt})}catch(e){toast(e.message)}});const pass=document.querySelector('#passpower');if(pass)pass.onclick=async()=>{try{await api('power',{id:null,powerStartedAt:room.powerStartedAt})}catch(e){toast(e.message)}};document.querySelectorAll('[data-die]').forEach(b=>b.onclick=async()=>{try{await api('roll',{die:b.dataset.die})}catch(e){toast(e.message)}});document.querySelectorAll('[data-choice]').forEach(b=>b.onclick=async()=>{try{await api('choose',{choice:b.dataset.choice})}catch(e){toast(e.message)}});const nx=document.querySelector('#next');
-const resultVersion=room.version;
+const resultId=room.resultId??room.version;
 if(nx){
-  nx.disabled=transitioning;
+  nx.disabled=transitioning||Boolean(room.nextReady?.[player]);
   nx.onclick=event=>{
     event.preventDefault();
     event.stopPropagation();
-    if(room?.phase==='result'&&room.code===selectionCode&&room.version===resultVersion)return playTransition('next',{version:resultVersion});
+    if(room?.phase==='result'&&room.code===selectionCode&&(room.resultId??room.version)===resultId&&!room.nextReady?.[player]){
+      return playTransition('next',{resultId});
+    }
   };
 }const home=document.querySelector('#home');if(home)home.onclick=()=>exitMatch();const forfeit=document.querySelector('#forfeit');if(forfeit)forfeit.onclick=forfeitMatch;}
 function render(){if(!room)return landing();if(room.phase==='lobby')setup();else game()}
