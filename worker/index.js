@@ -1,4 +1,4 @@
-import {drawPlayArt} from './play-art.js';
+import {PLAY_ART_SCRIPT} from './play-art.js';
 
 const TEAMS = ['New York','Miami','Washington','Los Angeles','Dallas','Minnesota','Indianapolis','Cleveland','Chicago','San Francisco','Denver','Seattle'];
 const PLAYS = ['Run Left','Run Right','Short Pass','Long Pass'];
@@ -300,7 +300,7 @@ button.play-card:active{transform:translateY(2px)}
 .locked-card{max-width:215px;margin:12px auto;text-align:left}
 </style></head><body><main id="app"></main><script>
 const POWERS=${JSON.stringify(POWERS)},TEAMS=${JSON.stringify(TEAMS)},PLAYS=${JSON.stringify(PLAYS)},MATRIX=${JSON.stringify(MATRIX)};
-const drawPlayArt=${drawPlayArt.toString()};
+${PLAY_ART_SCRIPT}
 let room=null,player=0,busy=false,polling=false,timer=null,toastTimer=null,forfeiting=false;
 const app=document.querySelector('#app'),saved=JSON.parse(localStorage.getItem('cyberbowl-room')||'null');
 const h=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));

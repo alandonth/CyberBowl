@@ -1,5 +1,6 @@
-// Draw at native pixel resolution so the field and sprites scale like arcade art.
-export function drawPlayArt(canvas, play, defense) {
+// Keep the browser script as text so Worker bundling cannot inject server-only helpers.
+export const PLAY_ART_SCRIPT = `
+function drawPlayArt(canvas, play, defense) {
   const ctx = canvas.getContext('2d');
   if (!ctx) return;
   const formations = [
@@ -68,3 +69,4 @@ export function drawPlayArt(canvas, play, defense) {
   defenders.forEach(([x,y])=>player(x,y,defense?ink:'#6293a7',defense?helmet:'#91b8c3'));
   if(!defense&&play>=2)rect('#ffdd81',56,39,3,2);
 }
+`;
