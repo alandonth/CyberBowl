@@ -26,7 +26,7 @@ async function putRoom(env,s){
   if(env?.DB){const v=s.version||1;await env.DB.prepare('INSERT INTO matches(code,state_json,version,updated_at) VALUES(?,?,?,?) ON CONFLICT(code) DO UPDATE SET state_json=excluded.state_json,version=excluded.version,updated_at=excluded.updated_at').bind(s.code,JSON.stringify(s),v,Date.now()).run();}
   else MEMORY.set(s.code,structuredClone(s));
 }
-function visibleState(s,player){return {...s,viewer:player,picks:s.phase==='playing'?{[player]:s.picks?.[player]}:s.picks,players:s.players.map((p,i)=>({...p,powers:s.phase==='lobby'||i===player?p.powers:[],used:i===player?p.used:[]}))};}
+function visibleState(s,player){const offer=s.phase==='power'?powerOffer(s):null;return {...s,offeredPower:offer?.player===player?offer.id:null,viewer:player,picks:s.phase==='playing'?{[player]:s.picks?.[player]}:s.picks,players:s.players.map((p,i)=>({...p,powers:s.phase==='lobby'||i===player?p.powers:[],used:p.used||[]}))};}
 function pushLog(s,message){s.log.unshift({message,at:Date.now()});s.log=s.log.slice(0,14);}
 function moveSpot(s,yards){
   const next=s.spot+yards;
@@ -52,6 +52,42 @@ function nextPossession(s,{nextSpot=25,onDowns=false}={}){
   if(onDowns&&!(previousQuarter===2&&s.quarter===3))nextSpot=100-s.spot;
   s.down=1;s.spot=Math.max(1,Math.min(99,nextSpot));s.firstDown=Math.min(100,s.spot+10);s.phase='playing';s.picks={};s.offensePlay=null;s.defensePlay=null;s.selectedPower=null;s.pendingDice=[];s.rolls={};s.result=null;s.pickStartedAt=Date.now();
 }
+const POWER_WINDOW_MS = 8000;
+function powerOffer(s){
+  if(s.selectedPower)return null;
+  const player=s.completedPass?s.offense:1-s.offense;
+  const id=s.completedPass?'catch':s.offensePlay?.startsWith('Run')?'stuffed':s.offensePlay==='Long Pass'?'sack':null;
+  const {powers,used}=s.players[player];
+  return powers.includes(id)&&!used?.includes(id)?{id,player}:null;
+}
+function openPowerWindow(s){
+  if(!powerOffer(s))return false;
+  s.phase='power';
+  s.powerStartedAt=Date.now();
+  return true;
+}
+function revealPlays(s,message){
+  s.offensePlay=s.picks[s.offense];
+  s.defensePlay=s.picks[1-s.offense];
+  pushLog(s,message??`PLAY REVEALED · ${s.offensePlay} vs ${s.defensePlay}`);
+  if(!openPowerWindow(s))resolveTable(s);
+}
+function completePass(s,yards,note=''){
+  s.completedPass={yards,note};
+  if(!openPowerWindow(s))applyYards(s,yards,note);
+}
+function declinePower(s){
+  s.powerStartedAt=null;
+  if(s.completedPass)applyYards(s,s.completedPass.yards,s.completedPass.note);
+  else resolveTable(s);
+}
+function consumePower(s,player,id){
+  const team=s.players[player];
+  // A saved roll from before this change may already have recorded the card.
+  if(team.used?.includes(id))return;
+  team.used=[...(team.used||[]),id];
+  pushLog(s,`${POWERS.find(p=>p.id===id).name} played!`);
+}
 function resolveTable(s){
   const d=PLAYS.indexOf(s.defensePlay),o=PLAYS.indexOf(s.offensePlay),cell=MATRIX[d][o];
   if(cell==='choice'){s.phase='choice';s.pendingDice=['yellow'];return;}
@@ -66,10 +102,10 @@ function applyYards(s,yards,note=''){
 }
 function finishPlay(s){
   if(s.phase!=='over')s.phase='result';
-  s.pendingDice=[];s.rolls={};s.picks={};s.offensePlay=null;s.defensePlay=null;s.selectedPower=null;s.pickStartedAt=null;
+  s.pendingDice=[];s.rolls={};s.picks={};s.offensePlay=null;s.defensePlay=null;s.selectedPower=null;s.completedPass=null;s.powerStartedAt=null;s.pickStartedAt=null;
 }
 function settleDice(s){
-  const vals=s.rolls;const white=vals.white;let yards=0,note='';
+  const vals=s.rolls;const white=vals.white;let yards=0;
   if(s.specialType){
     const total=Object.values(vals).reduce((n,v)=>n+(typeof v==='number'?v:0),0),type=s.specialType;s.specialType=null;
     if(type==='fieldGoal'){
@@ -81,13 +117,28 @@ function settleDice(s){
       const landing=s.spot+total;pushLog(s,`PUNT · ${total} yards`);s.result={headline:landing>=100?'TOUCHBACK!':'PUNT AWAY',yards:total,note:landing>=100?'Punt reaches the end zone · opponent starts at the 25.':`${total}-yard punt · opponent takes over`};nextPossession(s,{nextSpot:landing>=100?25:100-landing});s.phase='result';return;
     }
   }
+  if(s.selectedPower==='catch'&&vals.yac===undefined){
+    // Older matches could select BIG CATCH before the passing roll.
+    if(white==='catch'){s.pendingDice=['yac'];return;}
+    const team=s.players[s.offense];
+    team.used=(team.used||[]).filter(id=>id!=='catch');
+    s.selectedPower=null;
+  }
   if(white==='turn over'){pushLog(s,'INTERCEPTION!');s.result={headline:'TURNOVER!',yards:0,note:'Defense intercepts and takes over at the spot.'};nextPossession(s);s.phase='result';return;}
   if(white==='incomplete'){const headline=moveSpot(s,0);s.result={headline:headline==='TURNOVER ON DOWNS'?headline:'INCOMPLETE!',yards:0,note:headline==='TURNOVER ON DOWNS'?'Fourth down. Possession changes.':'No catch. Ball stays put; next down.'};finishPlay(s);return;}
   for(const [die,val] of Object.entries(vals))if(die!=='white')yards+=Number(val);
-  if(s.selectedPower==='sack'&&s.offensePlay==='Long Pass') {yards=-Math.abs(Number(vals.blue)||5);note='QB SACK!';}
-  if(s.selectedPower==='catch'&&white==='catch'&&s.offensePlay.includes('Pass')&&!vals.yac){s.pendingDice=['yac'];s.rolls={...vals};s.phase='rolling';return;}
-  if(vals.yac!==undefined){yards+=Number(vals.yac);note=`BIG CATCH! +${vals.yac} yards after catch`}
-  applyYards(s,yards,note);
+  if(s.selectedPower==='sack'){
+    consumePower(s,1-s.offense,'sack');
+    applyYards(s,-Math.abs(Number(vals.blue)||5),'QB SACK!');
+    return;
+  }
+  if(s.selectedPower==='catch'&&vals.yac!==undefined){
+    consumePower(s,s.offense,'catch');
+    applyYards(s,(s.completedPass?.yards??0)+yards,`BIG CATCH! +${vals.yac} yards after catch`);
+    return;
+  }
+  if(s.offensePlay.includes('Pass')&&!s.selectedPower)completePass(s,yards);
+  else applyYards(s,yards);
 }
 function finishRollIfReady(s){if(s.pendingDice.every(d=>s.rolls[d]!==undefined))settleDice(s);}
 async function mutate(env,code,fn){
@@ -113,9 +164,15 @@ async function api(req,env,url){
   if(url.pathname==='/api/state'){
     const code=url.searchParams.get('code')||'',player=Number(url.searchParams.get('player'));let s=await getRoom(env,code);if(!s)return json({error:'Game code not found.'},404);
     if(s.phase==='playing'&&s.pickStartedAt&&Date.now()-s.pickStartedAt>20000){
-      await mutate(env,code,r=>{if(r.phase!=='playing'||Date.now()-r.pickStartedAt<=20000)return;for(let p=0;p<2;p++)if(!r.picks[p])r.picks[p]=(p===r.offense?PLAYS:['Run Left','Run Right','Short Pass','Long Pass'])[Math.floor(Math.random()*4)];r.offensePlay=r.picks[r.offense];r.defensePlay=r.picks[1-r.offense];r.phase='power';r.powerStartedAt=Date.now();pushLog(r,'CLOCK EXPIRED · plays revealed');});
-    }else if(s.phase==='power'&&s.powerStartedAt&&Date.now()-s.powerStartedAt>8000){
-      await mutate(env,code,r=>{if(r.phase!=='power'||Date.now()-r.powerStartedAt<=8000)return;r.passed={0:true,1:true};if(r.selectedPower==='stuffed'){moveSpot(r,0);r.result={headline:'RUN STUFFED!',yards:0,note:'Defense shuts it down at the line.'};finishPlay(r);}else if(r.selectedPower==='sack'){r.pendingDice=['blue'];r.rolls={};r.phase='rolling';}else resolveTable(r);});
+      await mutate(env,code,r=>{
+        if(r.phase!=='playing'||Date.now()-r.pickStartedAt<=20000)return;
+        for(let p=0;p<2;p++)if(!r.picks[p])r.picks[p]=PLAYS[Math.floor(Math.random()*PLAYS.length)];
+        revealPlays(r,'CLOCK EXPIRED · plays revealed');
+      });
+    }else if(s.phase==='power'&&Date.now()-s.powerStartedAt>=POWER_WINDOW_MS){
+      await mutate(env,code,r=>{
+        if(r.phase==='power'&&Date.now()-r.powerStartedAt>=POWER_WINDOW_MS)declinePower(r);
+      });
     }
     s=await getRoom(env,code);return json({state:visibleState(s,player)});
   }
@@ -137,31 +194,36 @@ async function api(req,env,url){
       if(s.picks[player])return {error:'Your play is already locked in.'};
       const choices=player===s.offense?PLAYS:['Run Left','Run Right','Short Pass','Long Pass'];if(!choices.includes(body.play))return {error:'Invalid play card.'};
       s.picks[player]=body.play;
-      if(Object.keys(s.picks).length===2){s.offensePlay=s.picks[s.offense];s.defensePlay=s.picks[1-s.offense];s.phase='power';s.powerStartedAt=Date.now();pushLog(s,`PLAY REVEALED · ${s.offensePlay} vs ${s.defensePlay}`);}
+      if(Object.keys(s.picks).length===2)revealPlays(s);
       return;
     }
     if(url.pathname==='/api/power'){
       if(s.phase!=='power')return {error:'No power-up window is open.'};
-      if(s.selectedPower)return {error:'A power-up was already played on this down.'};
+      if(body.powerStartedAt!==undefined&&body.powerStartedAt!==s.powerStartedAt)return {error:'That power-up window has closed.'};
+      if(Date.now()-s.powerStartedAt>=POWER_WINDOW_MS){declinePower(s);return;}
+      const offer=powerOffer(s);
+      if(!offer||offer.player!==player)return {error:'No power card is available for you on this play.'};
       const id=body.id;
-      if(id&&(!s.players[player].powers.includes(id)||s.players[player].used?.includes(id)))return {error:'That power card is unavailable.'};
-      if(id){
-        const eligible=id==='stuffed'?player===1-s.offense&&s.offensePlay.startsWith('Run'):id==='sack'?player===1-s.offense&&s.offensePlay==='Long Pass':id==='catch'?player===s.offense&&s.offensePlay.includes('Pass'):false;
-        if(!eligible)return {error:'That power card does not apply to this play.'};
-        s.selectedPower=id;s.players[player].used=[...(s.players[player].used||[]),id];pushLog(s,`${POWERS.find(p=>p.id===id).name} played!`);
-      }
-      s.passed=s.passed||{};s.passed[player]=true;
-      if(s.selectedPower||Object.keys(s.passed).length===2){
-        s.passed={};
-        if(s.selectedPower==='stuffed'){moveSpot(s,0);s.result={headline:'RUN STUFFED!',yards:0,note:'Defense shuts it down at the line.'};finishPlay(s);}
-        else if(s.selectedPower==='sack'){s.pendingDice=['blue'];s.rolls={};s.phase='rolling';}
-        else resolveTable(s);
+      if(!id){declinePower(s);return;}
+      if(id!==offer.id)return {error:'That power card is unavailable.'};
+
+      s.selectedPower=id;
+      s.powerStartedAt=null;
+      if(id==='stuffed'){
+        consumePower(s,player,id);
+        moveSpot(s,0);
+        s.result={headline:'RUN STUFFED!',yards:0,note:'Defense shuts it down at the line.'};
+        finishPlay(s);
+      }else{
+        s.pendingDice=[id==='sack'?'blue':'yac'];
+        s.rolls={};
+        s.phase='rolling';
       }
       return;
     }
     if(url.pathname==='/api/choose'){
       if(s.phase!=='choice'||player!==s.offense)return {error:'Only offense can make this choice.'};
-      if(body.choice==='15'){applyYards(s,15,'Safe play: guaranteed 15 yards.');}
+      if(body.choice==='15'){completePass(s,15,'Safe play: guaranteed 15 yards.');}
       else if(body.choice==='yellow'){s.pendingDice=['yellow'];s.rolls={};s.phase='rolling';}
       else return {error:'Choose 15 or yellow.'};return;
     }
@@ -193,7 +255,7 @@ const POWERS=${JSON.stringify(POWERS)},TEAMS=${JSON.stringify(TEAMS)},PLAYS=${JS
 let room=null,player=0,busy=false,polling=false,timer=null,toastTimer=null;
 const app=document.querySelector('#app'),saved=JSON.parse(localStorage.getItem('cyberbowl-room')||'null');
 const h=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const api=async(path,body)=>{const r=await fetch('/api/'+path,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({...body,code:room?.code,player})});const d=await r.json();if(!r.ok)throw Error(d.error||'Something went wrong');if(d.state){room=d.state;render()}return d};
+const api=async(path,body)=>{const r=await fetch('/api/'+path,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({...body,code:room?.code,player})});const d=await r.json();if(!r.ok)throw Error(d.error||'Something went wrong');if(d.state&&d.state.version>=room.version){room=d.state;render()}return d};
 function toast(msg){let n=document.querySelector('.toast');if(n)n.remove();n=document.createElement('div');n.className='toast';n.textContent=msg;document.body.append(n);clearTimeout(toastTimer);toastTimer=setTimeout(()=>n.remove(),2300)}
 function shell(content){return \`<header class="top"><div class="brand"><div class="brand-mark">CB</div><div class="brand-name">CYBERBOWL<small>8-BIT FOOTBALL · 1.0</small></div></div><div class="status">● LIVE MATCH</div></header>\${content}<footer class="foot">TWO PLAYERS · ONE FIELD · NO HUDDLE TOO LONG</footer>\`}
 function landing(){app.innerHTML=shell(\`<section class="hero"><div class="eyebrow">PICK YOUR PLAY. BEAT THE CLOCK.</div><h1>Call the<br><span>shot.</span></h1><p>Retro football strategy. Secret play cards. Big dice drama. Bring a friend into the game with one code.</p></section><section class="panel"><h2>Start a new match</h2><input class="field" id="name" maxlength="18" placeholder="Your player name" autocomplete="nickname"><button class="btn" id="create">Create game &amp; get a code</button><p class="hint">No account needed. Your friend joins with your 5-character code.</p></section><section class="panel"><h2>Join a match</h2><input class="field" id="joinname" maxlength="18" placeholder="Your player name" autocomplete="nickname"><input class="field" id="joincode" maxlength="5" placeholder="GAME CODE" style="text-transform:uppercase;letter-spacing:4px"><button class="btn secondary" id="join">Join the game</button></section>\`);
@@ -205,14 +267,21 @@ function selectedSetup(){const me=room.players[player];return \`<section class="
 function setup(){app.innerHTML=shell(\`<section class="hero" style="margin-top:23px"><div class="eyebrow">HEAD-TO-HEAD · INVITE ONLY</div><h1>Pick your<br><span>side.</span></h1><p>Choose your city and lock in two power plays before kickoff.</p></section>\${selectedSetup()}\`);document.querySelector('#share').onclick=async()=>{const url=location.href;try{if(navigator.share)await navigator.share({title:'Join my CyberBowl',text:\`Join my game with code \${room.code}\`,url});else{await navigator.clipboard.writeText(\`Join my CyberBowl: \${room.code} · \${url}\`);toast('Invite copied to clipboard')}}catch{}};document.querySelectorAll('[data-team]').forEach(b=>b.onclick=()=>{room.players[player].team=b.dataset.team;render()});document.querySelectorAll('[data-power]').forEach(b=>b.onclick=()=>{let a=room.players[player].powers||[],id=b.dataset.power;if(a.includes(id))a=a.filter(x=>x!==id);else if(a.length<2)a=[...a,id];else toast('Choose exactly two cards');room.players[player].powers=a;render()});document.querySelector('#ready').onclick=async()=>{try{if(!room.players[player].team||room.players[player].powers.length!==2)return toast('Choose a team and two power cards first');await api('setup',{team:room.players[player].team,powers:room.players[player].powers})}catch(e){toast(e.message)}};document.querySelector('#leave').onclick=()=>{localStorage.removeItem('cyberbowl-room');room=null;landing()}}
 function scoreboard(){const a=room.players[0],b=room.players[1],off=room.players[room.offense],movingRight=room.offense===0,pct=Math.max(0,Math.min(100,movingRight?room.spot:100-room.spot));return \`<section class="scoreboard"><div class="scoretop"><span>QUARTER \${room.quarter}</span><span>POSSESSION \${room.possession+1} / 2</span></div><div class="scores"><div class="club \${room.offense===0?'off':''}">\${h(a.team||a.name)}<strong>\${room.score[0]}</strong></div><div class="dash">:</div><div class="club \${room.offense===1?'off':''}">\${h(b.team||b.name)}<strong>\${room.score[1]}</strong></div></div><div class="fieldbar"><div class="ball" style="left:\${pct}%"></div></div><div class="endlabels"><span>\${movingRight?'OWN GOAL':'GOAL LINE'}</span><span>50 YD</span><span>\${movingRight?'GOAL LINE':'OWN GOAL'}</span></div><div class="game-meta"><div class="metric"><small>DOWN</small><b>\${['','1ST','2ND','3RD','4TH'][room.down]||'1ST'}</b></div><div class="metric"><small>TO GO</small><b>\${Math.max(0,room.firstDown-room.spot)} YDS</b></div><div class="metric"><small>AT THE</small><b>\${room.spot}</b></div></div><div class="versus"><span>\${h(off.team)} has the ball</span><span class="vs">\${h(room.players[1-room.offense].team)} ON D</span></div></section>\`}
 function selectPlay(){const mine=room.picks?.[player],secs=Math.max(0,20-Math.floor((Date.now()-(room.pickStartedAt||Date.now()))/1000)),offense=player===room.offense;const plays=mine?'<div class="wait"><span class="spin">◌</span><b>PLAY LOCKED IN</b><p class="hint">Waiting for '+h(room.players[1-player].name)+'…</p><div class="hiddenpick">Opponent play stays hidden.</div></div>':'<div class="play-grid">'+PLAYS.map(p=>'<button class="choice" data-play="'+p+'"><span>'+(offense?'OFFENSE':'DEFENSE')+' CARD</span><b>'+p+'</b></button>').join('')+'</div>'+(offense?'<div class="divider"></div><div class="eyebrow">SPECIAL TEAMS</div><div class="row"><button class="btn secondary" data-special="punt">Punt</button>'+(room.down===4?'<button class="btn secondary" data-special="fieldGoal">Field goal</button>':'')+'</div><p class="hint">Punt any down. Field goal on fourth down; roll all three distance dice.</p>':'');return '<div class="phase-title"><h2>'+(offense?'Your drive.':'Read the offense.')+'</h2><span class="clock">0:'+String(secs).padStart(2,'0')+'</span></div><p class="hint">'+(offense?'Choose the card your offense will run.':'Predict the play and set your defense.')+' Your card stays hidden until both players lock in.</p>'+plays;}
-function powerPhase(){const secs=Math.max(0,8-Math.floor((Date.now()-(room.powerStartedAt||Date.now()))/1000));const already=room.selectedPower;const ids=room.players[player].powers||[];const used=room.players[player].used||[];let eligible=ids.filter(id=>!used.includes(id)&&!already&&((id==='stuffed'&&player!==room.offense&&room.offensePlay.startsWith('Run'))||(id==='sack'&&player!==room.offense&&room.offensePlay==='Long Pass')||(id==='catch'&&player===room.offense&&room.offensePlay.includes('Pass'))));const passed=room.passed?.[player];return \`<div class="phase-title"><h2>Power play?</h2><span class="clock">0:\${String(secs).padStart(2,'0')}</span></div><div class="versus"><span>\${h(room.offensePlay)} <span class="vs">VS</span> \${h(room.defensePlay)}</span><span class="vs">REVEALED</span></div><p class="hint">The first power card played wins this down. It is used once this half.</p>\${already?\`<div class="wait"><b>\${h(POWERS.find(p=>p.id===already)?.name)} PLAYED</b><p class="hint">Both devices will resolve the same play.</p></div>\`:passed?\`<div class="wait"><b>PASS LOCKED IN</b><p class="hint">Waiting for the other player to react…</p></div>\`:\`<div class="powers">\${eligible.map(id=>{let p=POWERS.find(x=>x.id===id);return \`<button class="power" data-use="\${id}"><b>\${p.name}</b><small>\${p.detail}</small></button>\`}).join('')}</div><button class="btn secondary" id="passpower">No power card — resolve play</button>\`}\`}
+function powerPhase(){
+  const secs=Math.max(0,8-Math.floor((Date.now()-(room.powerStartedAt||Date.now()))/1000));
+  const card=POWERS.find(p=>p.id===room.offeredPower);
+  const description=room.completedPass?'Pass complete · '+room.completedPass.yards+' YDS':h(room.offensePlay)+' vs '+h(room.defensePlay);
+  return '<div class="phase-title"><h2>Power play?</h2><span class="clock">0:' + String(secs).padStart(2,'0') + '</span></div><p class="hint">' + description + '</p>' +
+    (card?'<div class="powers"><button class="power" data-use="' + card.id + '"><b>' + card.name + '</b><small>' + card.detail + '</small></button></div><button class="btn secondary" id="passpower">Decline power card</button>':
+      '<div class="wait">Waiting for the other team to decide…</div>');
+}
 function rolling(){const dice=room.pendingDice||[];const labels={blue:'BLUE',red:'RED',yellow:'YELLOW',white:'PASSING',yac:'YAC'};return \`<div class="phase-title"><h2>Roll the dice</h2><span class="clock">SHARED ROLL</span></div><p class="hint">Tap each glowing die. One roll, visible to both players.</p><div class="rolls">\${dice.map(d=>{const v=room.rolls?.[d],display=v===undefined?'TAP TO ROLL':typeof v==='number'?\`\${v} YDS\`:String(v).toUpperCase();return \`<button class="die \${v===undefined?'canroll':'rolled'}" data-die="\${d}" \${v!==undefined?'disabled':''}><span class="face">\${h(display)}</span><small>\${labels[d]||d.toUpperCase()} DIE</small></button>\`}).join('')}</div>\`}
 function resultPanel(){let r=room.result||{};return \`<div class="result"><div class="result-tag">PLAY RESULT · \${h(room.players[room.offense].team)}</div><h1>\${h(r.headline||'PLAY COMPLETE')}</h1><p>\${h(r.note||\`\${r.yards>0?'Ball moves forward':r.yards<0?'Ball moves back':'Ball stays put'}\${r.yards?\` · \${Math.abs(r.yards)} yards\`:''}\`)}</p></div><button class="btn" id="next">\${room.phase==='over'?'Final score':'Call next play'}</button>\`}
 function game(){let inside='';if(room.phase==='playing')inside=selectPlay();else if(room.phase==='power')inside=powerPhase();else if(room.phase==='choice')inside=player===room.offense?\`<div class="phase-title"><h2>Take the points?</h2><span class="clock">YOUR CALL</span></div><p class="hint">This matchup gives offense a choice: bank 15 yards or risk the yellow die.</p><div class="row"><button class="btn" data-choice="15">Take 15</button><button class="btn secondary" data-choice="yellow">Roll yellow</button></div>\`:\`<div class="wait"><span class="spin">◌</span><b>OFFENSE HAS THE CHOICE</b><p class="hint">Take a guaranteed 15 yards or roll the yellow die.</p></div>\`;else if(room.phase==='rolling')inside=rolling();else if(room.phase==='result'||room.phase==='over')inside=resultPanel();else inside=\`<div class="wait"><span class="spin">◌</span><b>WAITING FOR GAME STATE</b></div>\`;
 app.innerHTML=shell(\`<section class="hero" style="margin:18px 0 10px"><div class="eyebrow">\${h(room.code)} · \${room.phase==='over'?'FINAL':\`QUARTER \${room.quarter}\`}</div><h1 style="font-size:43px">Drive <span>on.</span></h1></section>\${scoreboard()}<section class="panel">\${inside}</section>\${room.phase==='over'?\`<div class="panel"><h2>\${room.winner==='TIE'?'IT’S A TIE':\`\${h(room.players[room.winner]?.team)} WINS!\`}</h2><button class="btn ghost" id="home">Exit match</button></div>\`:''}<section class="panel"><div class="eyebrow">GAME FEED</div><div class="log">\${(room.log||[]).map(x=>\`<div>\${h(x.message)}</div>\`).join('')||'<div>Kickoff is almost here…</div>'}</div></section>\`);
-document.querySelectorAll('[data-play]').forEach(b=>b.onclick=async()=>{try{await api('pick',{play:b.dataset.play})}catch(e){toast(e.message)}});document.querySelectorAll('[data-special]').forEach(b=>b.onclick=async()=>{try{await api('special',{action:b.dataset.special})}catch(e){toast(e.message)}});document.querySelectorAll('[data-use]').forEach(b=>b.onclick=async()=>{try{await api('power',{id:b.dataset.use})}catch(e){toast(e.message)}});const pass=document.querySelector('#passpower');if(pass)pass.onclick=async()=>{try{await api('power',{id:null})}catch(e){toast(e.message)}};document.querySelectorAll('[data-die]').forEach(b=>b.onclick=async()=>{try{await api('roll',{die:b.dataset.die})}catch(e){toast(e.message)}});document.querySelectorAll('[data-choice]').forEach(b=>b.onclick=async()=>{try{await api('choose',{choice:b.dataset.choice})}catch(e){toast(e.message)}});const nx=document.querySelector('#next');if(nx)nx.onclick=async()=>{if(room.phase==='over')return;try{await api('next',{})}catch(e){toast(e.message)}};const home=document.querySelector('#home');if(home)home.onclick=()=>{localStorage.removeItem('cyberbowl-room');room=null;landing()};}
+document.querySelectorAll('[data-play]').forEach(b=>b.onclick=async()=>{try{await api('pick',{play:b.dataset.play})}catch(e){toast(e.message)}});document.querySelectorAll('[data-special]').forEach(b=>b.onclick=async()=>{try{await api('special',{action:b.dataset.special})}catch(e){toast(e.message)}});document.querySelectorAll('[data-use]').forEach(b=>b.onclick=async()=>{try{await api('power',{id:b.dataset.use,powerStartedAt:room.powerStartedAt})}catch(e){toast(e.message)}});const pass=document.querySelector('#passpower');if(pass)pass.onclick=async()=>{try{await api('power',{id:null,powerStartedAt:room.powerStartedAt})}catch(e){toast(e.message)}};document.querySelectorAll('[data-die]').forEach(b=>b.onclick=async()=>{try{await api('roll',{die:b.dataset.die})}catch(e){toast(e.message)}});document.querySelectorAll('[data-choice]').forEach(b=>b.onclick=async()=>{try{await api('choose',{choice:b.dataset.choice})}catch(e){toast(e.message)}});const nx=document.querySelector('#next');if(nx)nx.onclick=async()=>{if(room.phase==='over')return;try{await api('next',{})}catch(e){toast(e.message)}};const home=document.querySelector('#home');if(home)home.onclick=()=>{localStorage.removeItem('cyberbowl-room');room=null;landing()};}
 function render(){if(!room)return landing();if(room.phase==='lobby')setup();else game()}
-async function poll(){if(polling||!room)return;polling=true;try{const r=await fetch(\`/api/state?code=\${encodeURIComponent(room.code)}&player=\${player}&v=\${room.version||0}\`);const d=await r.json();if(r.ok&&d.state&&d.state.version!==room.version){const local=room.players[player],fresh=d.state;if(fresh.phase==='lobby'&&!local.ready&&!fresh.players[player].ready){fresh.players[player].team=local.team;fresh.players[player].powers=local.powers}room=fresh;save();render()}}catch{}finally{polling=false}}
+async function poll(){if(polling||!room)return;polling=true;try{const r=await fetch(\`/api/state?code=\${encodeURIComponent(room.code)}&player=\${player}&v=\${room.version||0}\`);const d=await r.json();if(r.ok&&d.state&&d.state.version>room.version){const local=room.players[player],fresh=d.state;if(fresh.phase==='lobby'&&!local.ready&&!fresh.players[player].ready){fresh.players[player].team=local.team;fresh.players[player].powers=local.powers}room=fresh;save();render()}}catch{}finally{polling=false}}
 if(saved){player=saved.player;fetch(\`/api/state?code=\${encodeURIComponent(saved.code)}&player=\${player}\`).then(r=>r.json()).then(d=>{if(d.state){room=d.state;render()}else landing()}).catch(landing)}else landing();setInterval(poll,900);setInterval(()=>{const c=document.querySelector('.clock');if(c&&room&&['playing','power'].includes(room.phase)){const total=room.phase==='playing'?20:8,start=room.phase==='playing'?room.pickStartedAt:room.powerStartedAt;let s=Math.max(0,total-Math.floor((Date.now()-(start||Date.now()))/1000));c.textContent=\`0:\${String(s).padStart(2,'0')}\`}},250);
 if('serviceWorker'in navigator)navigator.serviceWorker.register('/sw.js').catch(()=>{});
 </script></body></html>`;
