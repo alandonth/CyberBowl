@@ -111,29 +111,55 @@ function finishPlay(s){
   if(s.phase!=='over')s.phase='result';
   s.pendingDice=[];s.rolls={};s.picks={};s.offensePlay=null;s.defensePlay=null;s.selectedPower=null;s.completedPass=null;s.powerStartedAt=null;s.pickStartedAt=null;
 }
+const DICE_REVEAL_MS = 2200;
+function distanceTotal(rolls){
+  return Object.values(rolls).reduce((total,face)=>total+(typeof face==='number'?face:0),0);
+}
+function revealDiceIfReady(s){
+  if(!s.pendingDice.every(die=>s.rolls[die]!==undefined))return;
+  // A Big Catch bonus is part of the same play. Keep the original passing roll in its recap.
+  const rolls=s.pendingDice.includes('yac')?{...s.diceReveal?.rolls,...s.rolls}:{...s.rolls};
+  s.diceReveal={rolls,total:distanceTotal(rolls),until:Date.now()+DICE_REVEAL_MS};
+  s.phase='diceReveal';
+}
+function finishPossessionWithResult(s,result,options){
+  nextPossession(s,options);
+  s.result=result;
+  finishPlay(s);
+}
 function settleDice(s){
-  const vals=s.rolls;const white=vals.white;let yards=0;
-  if(s.specialType){
-    const total=Object.values(vals).reduce((n,v)=>n+(typeof v==='number'?v:0),0),type=s.specialType;s.specialType=null;
-    if(type==='fieldGoal'){
-      if(total>100-s.spot){s.score[s.offense]+=3;pushLog(s,`FIELD GOAL · ${s.players[s.offense].team} +3`);s.result={headline:'FIELD GOAL!',yards:0,note:`${total} yards on the dice · 3 points`};nextPossession(s);if(s.phase!=='over')s.phase='result';}
-      else {pushLog(s,'FIELD GOAL MISSED');s.result={headline:'NO GOOD!',yards:0,note:`${total} yards on the dice · opponent takes over`};nextPossession(s,{nextSpot:100-s.spot});if(s.phase!=='over')s.phase='result';}
-      return;
+  const vals=s.rolls,white=vals.white,yards=distanceTotal(vals);
+  if(s.specialType==='fieldGoal'){
+    s.specialType=null;
+    if(yards>100-s.spot){
+      s.score[s.offense]+=3;
+      pushLog(s,`FIELD GOAL · ${s.players[s.offense].team} +3`);
+      finishPossessionWithResult(s,{headline:'FIELD GOAL!',yards:0,note:`${yards} yards on the dice · 3 points`});
+    }else{
+      pushLog(s,'FIELD GOAL MISSED');
+      finishPossessionWithResult(s,{headline:'NO GOOD!',yards:0,note:`${yards} yards on the dice · opponent takes over`},{nextSpot:100-s.spot});
     }
-    if(type==='punt'){
-      const landing=s.spot+total;pushLog(s,`PUNT · ${total} yards`);s.result={headline:landing>=100?'TOUCHBACK!':'PUNT AWAY',yards:total,note:landing>=100?'Punt reaches the end zone · opponent starts at the 25.':`${total}-yard punt · opponent takes over`};nextPossession(s,{nextSpot:landing>=100?25:100-landing});if(s.phase!=='over')s.phase='result';return;
-    }
+    return;
+  }
+  if(s.specialType==='punt'){
+    s.specialType=null;
+    const landing=s.spot+yards,touchback=landing>=100;
+    pushLog(s,`PUNT · ${yards} yards`);
+    finishPossessionWithResult(s,{
+      headline:touchback?'TOUCHBACK!':'PUNT AWAY',yards,
+      note:touchback?'Punt reaches the end zone · opponent starts at the 25.':`${yards}-yard punt · opponent takes over`
+    },{nextSpot:touchback?25:100-landing});
+    return;
   }
   if(s.selectedPower==='catch'&&vals.yac===undefined){
     // Older matches could select BIG CATCH before the passing roll.
-    if(white==='catch'){s.pendingDice=['yac'];return;}
+    if(white==='catch'){s.pendingDice=['yac'];s.phase='rolling';return;}
     const team=s.players[s.offense];
     team.used=(team.used||[]).filter(id=>id!=='catch');
     s.selectedPower=null;
   }
-  if(white==='turn over'){pushLog(s,'INTERCEPTION!');s.result={headline:'TURNOVER!',yards:0,note:'Defense intercepts and takes over at the spot.'};nextPossession(s);if(s.phase!=='over')s.phase='result';return;}
+  if(white==='turn over'){pushLog(s,'INTERCEPTION!');finishPossessionWithResult(s,{headline:'TURNOVER!',yards:0,note:'Defense intercepts and takes over at the spot.'});return;}
   if(white==='incomplete'){const headline=moveSpot(s,0);s.result={headline:headline==='TURNOVER ON DOWNS'?headline:'INCOMPLETE!',yards:0,note:headline==='TURNOVER ON DOWNS'?'Fourth down. Possession changes.':'No catch. Ball stays put; next down.'};finishPlay(s);return;}
-  for(const [die,val] of Object.entries(vals))if(die!=='white')yards+=Number(val);
   if(s.selectedPower==='sack'){
     consumePower(s,1-s.offense,'sack');
     applyYards(s,-Math.abs(Number(vals.blue)||5),'QB SACK!');
@@ -147,7 +173,6 @@ function settleDice(s){
   if(s.offensePlay.includes('Pass')&&!s.selectedPower)completePass(s,yards);
   else applyYards(s,yards);
 }
-function finishRollIfReady(s){if(s.pendingDice.every(d=>s.rolls[d]!==undefined))settleDice(s);}
 async function mutate(env,code,fn){
   for(let i=0;i<4;i++){
     const s=await getRoom(env,code);if(!s)return {error:'Game code not found.',status:404};const version=s.version||1;const result=fn(s);
@@ -180,6 +205,11 @@ async function api(req,env,url){
     }else if(s.phase==='power'&&Date.now()-s.powerStartedAt>=POWER_WINDOW_MS){
       await mutate(env,code,r=>{
         if(r.phase==='power'&&Date.now()-r.powerStartedAt>=POWER_WINDOW_MS)declinePower(r);
+      });
+    }else if(s.phase==='diceReveal'&&Date.now()>=s.diceReveal.until){
+      await mutate(env,code,r=>{
+        if(r.phase!=='diceReveal'||Date.now()<r.diceReveal.until)return {unchanged:true};
+        settleDice(r);
       });
     }
     s=await getRoom(env,code);return json({state:visibleState(s,player)});
@@ -255,7 +285,7 @@ async function api(req,env,url){
     }
     if(url.pathname==='/api/roll'){
       if(s.phase!=='rolling'||!s.pendingDice.includes(body.die)||s.rolls[body.die]!==undefined)return {error:'That die cannot be rolled right now.'};
-      const faces=DICE[body.die==='yac'?'blue':body.die];if(!faces)return {error:'Unknown die.'};s.rolls[body.die]=faces[Math.floor(Math.random()*faces.length)];pushLog(s,`${body.die.toUpperCase()} DICE · ${s.rolls[body.die]}`);finishRollIfReady(s);return;
+      const faces=DICE[body.die==='yac'?'blue':body.die];if(!faces)return {error:'Unknown die.'};s.rolls[body.die]=faces[Math.floor(Math.random()*faces.length)];pushLog(s,`${body.die.toUpperCase()} DICE · ${s.rolls[body.die]}`);revealDiceIfReady(s);return;
     }
     if(url.pathname==='/api/special'){
       if(s.phase!=='playing'||player!==s.offense)return {error:'Only offense can call special teams.'};
@@ -265,7 +295,7 @@ async function api(req,env,url){
       s.specialType=body.action;s.pendingDice=body.action==='fieldGoal'?['blue','red','yellow']:['blue','red','yellow'];s.rolls={};s.phase='rolling';pushLog(s,body.action==='punt'?'PUNT CALLED':'FIELD GOAL ATTEMPT');return;
     }
     if(url.pathname==='/api/next'){
-      if(s.phase!=='result')return {error:'The play is not finished yet.'};if(s.quarter>=4&&s.possession===0){s.phase='over';s.winner=s.score[0]===s.score[1]?'TIE':s.score[0]>s.score[1]?0:1;return;}s.phase='playing';s.matchup=null;s.result=null;s.picks={};s.selectedPower=null;s.pickStartedAt=Date.now();return;
+      if(s.phase!=='result')return {error:'The play is not finished yet.'};if(s.quarter>=4&&s.possession===0){s.phase='over';s.winner=s.score[0]===s.score[1]?'TIE':s.score[0]>s.score[1]?0:1;return;}s.phase='playing';s.matchup=null;s.diceReveal=null;s.result=null;s.picks={};s.selectedPower=null;s.pickStartedAt=Date.now();return;
     }
     return {error:'Unknown action.',status:404};
   });
@@ -292,6 +322,7 @@ button.play-card:active{transform:translateY(2px)}
 .card-line>span:first-child{flex-shrink:0}
 .outcome{display:inline-flex;gap:3px;align-items:center;font-weight:bold;white-space:nowrap}
 .dice-icon{display:inline-grid;place-items:center;min-width:1.15em;height:1.15em;border:1px solid #0a1020;box-shadow:1px 1px #020811;background:var(--die-color);color:#101728;font-size:.95em;font-weight:bold}
+.die.rolled .face{font-size:clamp(12px,3.1vw,18px);overflow-wrap:anywhere}
 .dice-red{--die-color:#ff8079}.dice-blue{--die-color:#83c8ff}.dice-yellow{--die-color:#ffdd75}.dice-white{--die-color:#f9f5e6}
 .matchup-panel{border-color:#91aa69}
 .matchup-outcome{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:12px;padding:8px 10px;background:#233825;border-left:3px solid var(--lime);font-size:18px}
@@ -369,7 +400,26 @@ function powerPhase(){
     (card?'<div class="powers"><button class="power" data-use="' + card.id + '"><b>' + card.name + '</b><small>' + card.detail + '</small></button></div><button class="btn secondary" id="passpower">Decline power card</button>':
       '<div class="wait">Waiting for the other team to decide…</div>');
 }
-function rolling(){const dice=room.pendingDice||[];const labels={blue:'BLUE',red:'RED',yellow:'YELLOW',white:'PASSING',yac:'YAC'};return \`<div class="phase-title"><h2>Roll the dice</h2><span class="clock">SHARED ROLL</span></div><p class="hint">Tap each glowing die. One roll, visible to both players.</p><div class="rolls">\${dice.map(d=>{const v=room.rolls?.[d],display=v===undefined?'TAP TO ROLL':typeof v==='number'?\`\${v} YDS\`:String(v).toUpperCase();return \`<button class="die \${v===undefined?'canroll':'rolled'}" data-die="\${d}" \${v!==undefined?'disabled':''}><span class="face">\${h(display)}</span><small>\${dieIcon(d==='yac'?'blue':d)} \${labels[d]||d.toUpperCase()} DIE</small></button>\`}).join('')}</div>\`}
+function diceFaces(dice,rolls,canRoll=false){
+  const labels={blue:'BLUE',red:'RED',yellow:'YELLOW',white:'PASSING',yac:'YAC'};
+  const passing={catch:'Catch','turn over':'Turnover',incomplete:'Incomplete'};
+  return '<div class="rolls">'+dice.map(die=>{
+    const face=rolls[die];
+    const label=dieIcon(die==='yac'?'blue':die)+' '+labels[die]+' DIE';
+    if(canRoll&&face===undefined)return '<button class="die canroll" data-die="'+die+'"><span class="face">TAP TO ROLL</span><small>'+label+'</small></button>';
+    const display=die==='white'?passing[face]:face+' YDS';
+    return '<div class="die rolled"><span class="face">'+h(display)+'</span><small>'+label+'</small></div>';
+  }).join('')+'</div>';
+}
+function diceRecap(){
+  const {rolls,total}=room.diceReveal;
+  return '<div role="status"><h2>Dice results</h2>'+diceFaces(Object.keys(rolls),rolls)+
+    '<div class="matchup-outcome"><span>Distance total</span><strong class="outcome">'+total+' YDS</strong></div></div>';
+}
+function rolling(){
+  return '<div class="phase-title"><h2>Roll the dice</h2><span class="clock">SHARED ROLL</span></div>'+
+    '<p class="hint">Tap each glowing die. One roll, visible to both players.</p>'+diceFaces(room.pendingDice,room.rolls,true);
+}
 function exitMatch(message=''){
   localStorage.removeItem('cyberbowl-room');
   room=null;
@@ -393,8 +443,8 @@ async function forfeitMatch(){
   }
 }
 function resultPanel(){let r=room.result||{};return \`<div class="result"><div class="result-tag">\${room.phase==='over'?'FINAL RESULT':'PLAY RESULT'}</div><h1>\${h(r.headline||'PLAY COMPLETE')}</h1><p>\${h(r.note||\`\${r.yards>0?'Ball moves forward':r.yards<0?'Ball moves back':'Ball stays put'}\${r.yards?\` · \${Math.abs(r.yards)} yards\`:''}\`)}</p></div>\${room.phase==='over'?'':'<button class="btn" id="next">Call next play</button>'}\`}
-function game(){let inside='';if(room.phase==='playing')inside=selectPlay();else if(room.phase==='power')inside=powerPhase();else if(room.phase==='choice')inside=player===room.offense?\`<div class="phase-title"><h2>Take the points?</h2><span class="clock">YOUR CALL</span></div><p class="hint">This matchup gives offense a choice: bank 15 yards or risk the yellow die.</p><div class="row"><button class="btn" data-choice="15">Take 15 yards</button><button class="btn secondary" data-choice="yellow">\${dieIcon("yellow")} Roll yellow</button></div>\`:\`<div class="wait"><span class="spin">◌</span><b>OFFENSE HAS THE CHOICE</b><p class="hint">Take a guaranteed 15 yards or roll the yellow die.</p></div>\`;else if(room.phase==='rolling')inside=rolling();else if(room.phase==='result'||room.phase==='over')inside=resultPanel();else inside=\`<div class="wait"><span class="spin">◌</span><b>WAITING FOR GAME STATE</b></div>\`;
-app.innerHTML=shell(\`<section class="hero" style="margin:18px 0 10px"><div class="eyebrow">\${h(room.code)} · \${room.phase==='over'?'FINAL':\`QUARTER \${room.quarter}\`}</div><h1 style="font-size:43px">Drive <span>on.</span></h1></section>\${scoreboard()}\${revealPanel()}<section class="panel">\${inside}</section>\${room.phase==='over'?\`<div class="panel"><h2>\${room.winner==='TIE'?'IT’S A TIE':\`\${h(room.players[room.winner]?.team)} WINS!\`}</h2><button class="btn ghost" id="home">Exit match</button></div>\`:\`<button class="btn ghost" id="forfeit" \${forfeiting?'disabled':''}>Forfeit and exit</button>\`}<section class="panel"><div class="eyebrow">GAME FEED</div><div class="log">\${(room.log||[]).map(x=>\`<div>\${h(x.message)}</div>\`).join('')||'<div>Kickoff is almost here…</div>'}</div></section>\`);
+function game(){let inside='';if(room.phase==='playing')inside=selectPlay();else if(room.phase==='power')inside=powerPhase();else if(room.phase==='choice')inside=player===room.offense?\`<div class="phase-title"><h2>Take the points?</h2><span class="clock">YOUR CALL</span></div><p class="hint">This matchup gives offense a choice: bank 15 yards or risk the yellow die.</p><div class="row"><button class="btn" data-choice="15">Take 15 yards</button><button class="btn secondary" data-choice="yellow">\${dieIcon("yellow")} Roll yellow</button></div>\`:\`<div class="wait"><span class="spin">◌</span><b>OFFENSE HAS THE CHOICE</b><p class="hint">Take a guaranteed 15 yards or roll the yellow die.</p></div>\`;else if(room.phase==='rolling')inside=rolling();else if(room.phase==='diceReveal')inside=diceRecap();else if(room.phase==='result'||room.phase==='over')inside=resultPanel();else inside=\`<div class="wait"><span class="spin">◌</span><b>WAITING FOR GAME STATE</b></div>\`;
+app.innerHTML=shell(\`<section class="hero" style="margin:18px 0 10px"><div class="eyebrow">\${h(room.code)} · \${room.phase==='over'?'FINAL':\`QUARTER \${room.quarter}\`}</div><h1 style="font-size:43px">Drive <span>on.</span></h1></section>\${scoreboard()}\${revealPanel()}\${room.diceReveal&&room.phase!=='diceReveal'?\`<section class="panel">\${diceRecap()}</section>\`: ''}<section class="panel">\${inside}</section>\${room.phase==='over'?\`<div class="panel"><h2>\${room.winner==='TIE'?'IT’S A TIE':\`\${h(room.players[room.winner]?.team)} WINS!\`}</h2><button class="btn ghost" id="home">Exit match</button></div>\`:\`<button class="btn ghost" id="forfeit" \${forfeiting?'disabled':''}>Forfeit and exit</button>\`}<section class="panel"><div class="eyebrow">GAME FEED</div><div class="log">\${(room.log||[]).map(x=>\`<div>\${h(x.message)}</div>\`).join('')||'<div>Kickoff is almost here…</div>'}</div></section>\`);
 document.querySelectorAll('[data-art]').forEach(canvas=>drawPlayArt(canvas,Number(canvas.dataset.art),canvas.dataset.defense==='true'));
 document.querySelectorAll('[data-play]').forEach(b=>b.onclick=async()=>{try{await api('pick',{play:b.dataset.play})}catch(e){toast(e.message)}});document.querySelectorAll('[data-special]').forEach(b=>b.onclick=async()=>{try{await api('special',{action:b.dataset.special})}catch(e){toast(e.message)}});document.querySelectorAll('[data-use]').forEach(b=>b.onclick=async()=>{try{await api('power',{id:b.dataset.use,powerStartedAt:room.powerStartedAt})}catch(e){toast(e.message)}});const pass=document.querySelector('#passpower');if(pass)pass.onclick=async()=>{try{await api('power',{id:null,powerStartedAt:room.powerStartedAt})}catch(e){toast(e.message)}};document.querySelectorAll('[data-die]').forEach(b=>b.onclick=async()=>{try{await api('roll',{die:b.dataset.die})}catch(e){toast(e.message)}});document.querySelectorAll('[data-choice]').forEach(b=>b.onclick=async()=>{try{await api('choose',{choice:b.dataset.choice})}catch(e){toast(e.message)}});const nx=document.querySelector('#next');if(nx)nx.onclick=async()=>{if(room.phase==='over')return;try{await api('next',{})}catch(e){toast(e.message)}};const home=document.querySelector('#home');if(home)home.onclick=()=>exitMatch();const forfeit=document.querySelector('#forfeit');if(forfeit)forfeit.onclick=forfeitMatch;}
 function render(){if(!room)return landing();if(room.phase==='lobby')setup();else game()}
