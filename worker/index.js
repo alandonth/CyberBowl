@@ -60,16 +60,21 @@ function moveSpot(s,yards){
 }
 function nextPossession(s,{nextSpot=25,onDowns=false,receivingKick=false}={}){
   const previousQuarter=s.quarter;
-  s.possession++;
-  if(s.possession>=2){
-    s.possession=0;
+  if(s.possession===1){
     if(s.quarter===4){s.phase='over';s.winner=s.score[0]===s.score[1]?'TIE':s.score[0]>s.score[1]?0:1;pushLog(s,'FINAL WHISTLE');return;}
+    s.possession=0;
     s.quarter++;
     if(s.quarter===3)s.players.forEach(p=>p.used=[]);
-    if(s.quarter===3||onDowns||receivingKick)s.offense=1-s.offense;
-  }else s.offense=1-s.offense;
+    const opener=s.quarterOpeners?.[s.quarter-1];
+    if(opener!==undefined)s.offense=opener;
+    else if(s.quarter===3||onDowns||receivingKick)s.offense=1-s.offense;
+  }else{
+    s.possession=1;
+    s.offense=1-s.offense;
+  }
   // The spot is measured from the offense's own goal line.
-  if(onDowns&&!(previousQuarter===2&&s.quarter===3))nextSpot=100-s.spot;
+  if(previousQuarter===2&&s.quarter===3)nextSpot=25;
+  else if(onDowns)nextSpot=100-s.spot;
   s.down=1;s.spot=Math.max(1,Math.min(99,nextSpot));s.firstDown=Math.min(100,s.spot+10);s.phase='playing';s.picks={};s.offensePlay=null;s.defensePlay=null;s.selectedPower=null;s.pendingDice=[];s.rolls={};s.result=null;s.pickStartedAt=Date.now();
 }
 const POWER_WINDOW_MS = 8000;
@@ -163,13 +168,14 @@ function settleDice(s){
   if(s.specialType==='punt'){
     s.specialType=null;
     const landing=s.spot+yards,touchback=landing>=100;
+    const quarter=s.quarter;
     pushLog(s,`PUNT · ${yards} yards`);
     nextPossession(s,{nextSpot:touchback?25:100-landing,receivingKick:true});
     const distance=touchback?`${yards}-yard punt reaches the goal line.`:`${yards}-yard punt lands at ${fieldPosition(landing)}.`;
     const receiver=s.players[s.offense];
     s.result={
       headline:touchback?'TOUCHBACK!':'PUNT AWAY',yards,
-      note:s.phase==='over'?distance:`${distance} ${receiver.team||receiver.name} starts at ${fieldPosition(s.spot)}.`
+      note:s.phase==='over'?distance:`${distance} ${receiver.team||receiver.name} starts ${quarter===2&&s.quarter===3?'the second half ':''}at ${fieldPosition(s.spot)}.`
     };
     finishPlay(s);
     return;
@@ -181,7 +187,7 @@ function settleDice(s){
     team.used=(team.used||[]).filter(id=>id!=='catch');
     s.selectedPower=null;
   }
-  if(white==='turn over'){pushLog(s,'INTERCEPTION!');finishPossessionWithResult(s,{headline:'TURNOVER!',yards:0,note:'Defense intercepts and takes over at the spot.'});return;}
+  if(white==='turn over'){pushLog(s,'INTERCEPTION!');finishPossessionWithResult(s,{headline:'TURNOVER!',yards:0,note:'Defense intercepts the pass.'});return;}
   if(white==='incomplete'){const headline=moveSpot(s,0);s.result={headline:headline==='TURNOVER ON DOWNS'?headline:'INCOMPLETE!',yards:0,note:headline==='TURNOVER ON DOWNS'?'Fourth down. Possession changes.':'No catch. Ball stays put; next down.'};finishPlay(s);return;}
   if(s.selectedPower==='sack'){
     consumePower(s,1-s.offense,'sack');
@@ -263,7 +269,32 @@ async function api(req,env,url){
       if(!team||powers.length!==2)return {error:'Choose a team and exactly two power cards.'};
       if(s.players[1-player].team===team)return {error:'Each player needs a different team.'};
       s.players[player].team=team;s.players[player].powers=powers;s.players[player].ready=true;
-      if(s.players.every(p=>p.ready)){s.phase='playing';s.pickStartedAt=Date.now();pushLog(s,'KICKOFF! Choose your first play.');}
+      if(s.players.every(p=>p.ready))s.phase='coinToss';
+      return;
+    }
+    if(url.pathname==='/api/toss'){
+      if(s.phase!=='coinToss'||s.coinToss)return {error:'The coin toss is closed.'};
+      if(player!==1)return {error:'The joining player calls the toss.'};
+      const call=body.call;
+      if(!['heads','tails'].includes(call))return {error:'Call heads or tails.'};
+      const face=Math.random()<0.5?'heads':'tails';
+      const winner=face===call?1:0;
+      s.coinToss={caller:player,call,face,winner};
+      pushLog(s,`COIN TOSS · ${s.players[player].team} called ${call}. ${face.toUpperCase()} · ${s.players[winner].team} wins the toss.`);
+      return;
+    }
+    if(url.pathname==='/api/toss-choice'){
+      if(s.phase!=='coinToss'||!s.coinToss)return {error:'The toss choice is closed.'};
+      if(player!==s.coinToss.winner)return {error:'Only the toss winner chooses which half to open.'};
+      const choice=body.choice;
+      if(!['receive','defer'].includes(choice))return {error:'Choose to receive or defer.'};
+      const first=choice==='receive'?player:1-player;
+      s.coinToss.choice=choice;
+      s.quarterOpeners=[first,first,1-first,1-first];
+      s.offense=s.quarterOpeners[0];
+      s.phase='playing';
+      s.pickStartedAt=Date.now();
+      pushLog(s,`KICKOFF · ${s.players[first].team} opens Q1 and Q2. ${s.players[1-first].team} opens Q3 and Q4.`);
       return;
     }
     if(url.pathname==='/api/pick'){
@@ -330,7 +361,6 @@ async function api(req,env,url){
       s.nextReady[player]=true;
       if(!s.nextReady.every(Boolean))return;
 
-      if(s.quarter>=4&&s.possession===0){s.phase='over';s.winner=s.score[0]===s.score[1]?'TIE':s.score[0]>s.score[1]?0:1;return;}
       s.phase='playing';s.matchup=null;s.diceReveal=null;s.result=null;s.picks={};s.selectedPower=null;s.pickStartedAt=Date.now();
       return;
     }
@@ -564,7 +594,31 @@ if(nx){
     }
   };
 }const home=document.querySelector('#home');if(home)home.onclick=()=>exitMatch();const forfeit=document.querySelector('#forfeit');if(forfeit)forfeit.onclick=forfeitMatch;}
-function render(){if(!room)return landing();if(room.phase==='lobby')setup();else game()}
+function coinTossScreen(){
+  const toss=room.coinToss;
+  let content;
+  if(!toss){
+    content=player===1
+      ? '<p class="hint">Call heads or tails. The winner chooses which half to open on offense.</p><div class="row"><button class="btn" data-toss="heads">Heads</button><button class="btn secondary" data-toss="tails">Tails</button></div>'
+      : '<div class="wait">Waiting for '+h(room.players[1].name)+' to call heads or tails.</div>';
+  }else{
+    const winner=room.players[toss.winner];
+    content='<div class="result" role="status"><div class="result-tag">'+h(room.players[toss.caller].name)+' called '+h(toss.call)+'</div><h1>'+h(toss.face)+'</h1><p>'+h(winner.name)+' wins the toss.</p></div>';
+    content+=player===toss.winner
+      ? '<p class="hint">Choose when your team opens on offense.</p><div class="row"><button class="btn" data-toss-choice="receive">Receive first</button><button class="btn secondary" data-toss-choice="defer">Defer to second half</button></div>'
+      : '<div class="wait">Waiting for '+h(winner.name)+' to choose which half to open.</div>';
+  }
+  app.innerHTML=shell('<section class="panel"><h2>Coin toss</h2>'+content+'</section><button class="btn ghost" id="forfeit">Forfeit and exit</button>');
+  const bind=(selector,path,key,dataset)=>document.querySelectorAll(selector).forEach(button=>button.onclick=async()=>{
+    button.disabled=true;
+    try{await playTransition(path,{[key]:button.dataset[dataset]});}
+    finally{button.disabled=false;}
+  });
+  bind('[data-toss]','toss','call','toss');
+  bind('[data-toss-choice]','toss-choice','choice','tossChoice');
+  document.querySelector('#forfeit').onclick=forfeitMatch;
+}
+function render(){if(!room)return landing();if(room.phase==='lobby')setup();else if(room.phase==='coinToss')coinTossScreen();else game()}
 async function poll(){if(polling||!room)return;polling=true;try{const r=await fetch(\`/api/state?code=\${encodeURIComponent(room.code)}&player=\${player}&v=\${room.version||0}\`);const d=await r.json();if(r.ok&&room&&d.state?.code===room.code&&d.state.version>room.version){const local=room.players[player],fresh=d.state;if(fresh.phase==='lobby'&&!local.ready&&!fresh.players[player].ready){fresh.players[player].team=local.team;fresh.players[player].powers=local.powers}room=fresh;save();render()}}catch{}finally{polling=false}}
 if(saved){player=saved.player;fetch(\`/api/state?code=\${encodeURIComponent(saved.code)}&player=\${player}\`).then(r=>r.json()).then(d=>{if(d.state){room=d.state;render()}else landing()}).catch(landing)}else landing();setInterval(poll,900);setInterval(()=>{const c=document.querySelector('.clock');if(c&&room&&['playing','power'].includes(room.phase)){const total=room.phase==='playing'?PICK_WINDOW_MS/1000:8,start=room.phase==='playing'?room.pickStartedAt:room.powerStartedAt;let s=Math.max(0,total-Math.floor((Date.now()-(start||Date.now()))/1000));c.textContent=\`0:\${String(s).padStart(2,'0')}\`;if(room.phase==='playing'&&s===0)updatePlayControls()}},250);
 if('serviceWorker'in navigator)navigator.serviceWorker.register('/sw.js').catch(()=>{});
