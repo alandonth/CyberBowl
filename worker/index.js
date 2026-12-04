@@ -43,9 +43,11 @@ function rollerFor(s,die){
   return die!=='white'&&s.selectedPower==='sack'?1-s.offense:s.offense;
 }
 function visibleState(s,player){
+  const {pendingResolution,...state}=s;
+  const playAnimation=s.playAnimation?{...s.playAnimation,elapsed:Math.max(0,Date.now()-s.playAnimation.startedAt)}:null;
   const offer=s.phase==='power'?powerOffer(s):null;
   const diceRollers=s.phase==='rolling'?Object.fromEntries(s.pendingDice.map(die=>[die,rollerFor(s,die)])):{};
-  return {...s,diceRollers,fieldPosition:fieldPosition(s.spot),matchup:s.phase==='playing'||s.phase==='lobby'?null:s.matchup??playMatchup(s),offeredPower:offer?.player===player?offer.id:null,viewer:player,picks:s.phase==='playing'?{[player]:s.picks?.[player]}:s.picks,players:s.players.map((p,i)=>({...p,powers:s.phase==='lobby'||i===player?p.powers:[],used:p.used||[]}))};
+  return {...state,playAnimation,diceRollers,fieldPosition:fieldPosition(s.spot),matchup:s.phase==='playing'||s.phase==='lobby'?null:s.matchup??playMatchup(s),offeredPower:offer?.player===player?offer.id:null,viewer:player,picks:s.phase==='playing'?{[player]:s.picks?.[player]}:s.picks,players:s.players.map((p,i)=>({...p,powers:s.phase==='lobby'||i===player?p.powers:[],used:p.used||[]}))};
 }
 function pushLog(s,message){s.log.unshift({message,at:Date.now()});s.log=s.log.slice(0,14);}
 function moveSpot(s,yards){
@@ -56,7 +58,7 @@ function moveSpot(s,yards){
   if(s.spot>=s.firstDown){s.down=1;s.firstDown=Math.min(100,s.spot+10);return 'FIRST DOWN!';}
   s.down++;
   if(s.down>4){pushLog(s,`Turnover on downs · ${s.players[s.offense].team} stopped at ${fieldPosition(s.spot)}`);nextPossession(s,{onDowns:true});return 'TURNOVER ON DOWNS';}
-  return yards>0?`GAIN OF ${yards}!`:yards<0?`LOSS OF ${Math.abs(yards)}!`:'NO GAIN!';
+  return yards>0?`${yards} YARD GAIN!`:yards<0?`${Math.abs(yards)} YARD LOSS!`:'NO GAIN!';
 }
 function nextPossession(s,{nextSpot=25,onDowns=false,receivingKick=false}={}){
   const previousQuarter=s.quarter;
@@ -101,11 +103,11 @@ function revealPlays(s,message){
 }
 function completePass(s,yards,note=''){
   s.completedPass={yards,note};
-  if(!openPowerWindow(s))applyYards(s,yards,note);
+  if(!openPowerWindow(s))animateYards(s,yards,note);
 }
 function declinePower(s){
   s.powerStartedAt=null;
-  if(s.completedPass)applyYards(s,s.completedPass.yards,s.completedPass.note);
+  if(s.completedPass)animateYards(s,s.completedPass.yards,s.completedPass.note);
   else resolveTable(s);
 }
 function consumePower(s,player,id){
@@ -118,16 +120,50 @@ function consumePower(s,player,id){
 function resolveTable(s){
   const {cell}=s.matchup??playMatchup(s);
   if(cell==='choice'){s.phase='choice';s.pendingDice=['yellow'];return;}
-  if(cell==='x'){const headline=moveSpot(s,0);s.result={headline:headline==='TURNOVER ON DOWNS'?headline:'INCOMPLETE!',yards:0,note:headline==='TURNOVER ON DOWNS'?'Fourth down. Possession changes.':'No catch. Ball stays put; next down.'};finishPlay(s);return;}
-  if(cell==='5'||cell==='-5'){applyYards(s,Number(cell));return;}
+  if(cell==='x'){animatePlay(s,{kind:'incomplete',yards:0});return;}
+  if(cell==='5'||cell==='-5'){animateYards(s,Number(cell));return;}
   if(cell==='red'||cell==='blue'||cell==='yellow'){s.pendingDice=[cell];s.rolls={};s.phase='rolling';return;}
   s.pendingDice=cell.split('+');s.rolls={};s.phase='rolling';
 }
-function applyYards(s,yards,note=''){
-  const headline=moveSpot(s,yards);
-  s.result={headline,yards,note,spot:s.spot,down:s.down};finishPlay(s);
+const PLAY_ANIMATION_MS = 1400;
+function animateYards(s,yards,note=''){
+  animatePlay(s,{kind:'yards',yards,note,power:s.selectedPower});
+}
+function animatePlay(s,resolution){
+  const position=spot=>s.offense===0?spot:100-spot;
+  const endSpot=Math.max(0,Math.min(100,s.spot+resolution.yards));
+  s.playAnimation={
+    from:position(s.spot),to:position(endSpot),direction:s.offense===0?1:-1,
+    flight:resolution.kind==='punt'||resolution.kind==='fieldGoal',
+    startedAt:Date.now(),duration:PLAY_ANIMATION_MS
+  };
+  s.pendingResolution=resolution;
+  s.phase='animating';
+  s.pickStartedAt=null;
+  s.powerStartedAt=null;
+}
+function finishAnimation(s){
+  const {kind,yards,note,power}=s.pendingResolution;
+  if(kind==='punt'||kind==='fieldGoal'){settleSpecial(s,kind,yards);return;}
+  if(kind==='interception'){
+    pushLog(s,'INTERCEPTION!');
+    finishPossessionWithResult(s,{headline:'TURNOVER!',yards:0,note:'Defense intercepts the pass.'});
+    return;
+  }
+  if(kind==='incomplete'){
+    const headline=moveSpot(s,0);
+    s.result={headline:headline==='TURNOVER ON DOWNS'?headline:'INCOMPLETE!',yards:0,
+      note:headline==='TURNOVER ON DOWNS'?'Fourth down. Possession changes.':'No catch. Ball stays put; next down.'};
+  }else{
+    if(power)consumePower(s,power==='catch'?s.offense:1-s.offense,power);
+    const headline=moveSpot(s,yards);
+    s.result={headline:kind==='stuffed'?'RUN STUFFED!':headline,yards,note,spot:s.spot,down:s.down};
+  }
+  finishPlay(s);
 }
 function finishPlay(s){
+  s.playAnimation=null;
+  s.pendingResolution=null;
   if(s.phase!=='over'){
     s.phase='result';
     s.resultId=s.version+1;
@@ -151,10 +187,9 @@ function finishPossessionWithResult(s,result,options){
   s.result=result;
   finishPlay(s);
 }
-function settleDice(s){
-  const vals=s.rolls,white=vals.white,yards=distanceTotal(vals);
-  if(s.specialType==='fieldGoal'){
-    s.specialType=null;
+function settleSpecial(s,kind,yards){
+  s.specialType=null;
+  if(kind==='fieldGoal'){
     if(yards>=100-s.spot){
       s.score[s.offense]+=3;
       pushLog(s,`FIELD GOAL · ${s.players[s.offense].team} +3`);
@@ -165,8 +200,7 @@ function settleDice(s){
     }
     return;
   }
-  if(s.specialType==='punt'){
-    s.specialType=null;
+  if(kind==='punt'){
     const landing=s.spot+yards,touchback=landing>=100;
     const quarter=s.quarter;
     pushLog(s,`PUNT · ${yards} yards`);
@@ -180,6 +214,10 @@ function settleDice(s){
     finishPlay(s);
     return;
   }
+}
+function settleDice(s){
+  const vals=s.rolls,white=vals.white,yards=distanceTotal(vals);
+  if(s.specialType){animatePlay(s,{kind:s.specialType,yards});return;}
   if(s.selectedPower==='catch'&&vals.yac===undefined){
     // Older matches could select BIG CATCH before the passing roll.
     if(white==='catch'){s.pendingDice=['yac'];s.phase='rolling';return;}
@@ -187,20 +225,18 @@ function settleDice(s){
     team.used=(team.used||[]).filter(id=>id!=='catch');
     s.selectedPower=null;
   }
-  if(white==='turn over'){pushLog(s,'INTERCEPTION!');finishPossessionWithResult(s,{headline:'TURNOVER!',yards:0,note:'Defense intercepts the pass.'});return;}
-  if(white==='incomplete'){const headline=moveSpot(s,0);s.result={headline:headline==='TURNOVER ON DOWNS'?headline:'INCOMPLETE!',yards:0,note:headline==='TURNOVER ON DOWNS'?'Fourth down. Possession changes.':'No catch. Ball stays put; next down.'};finishPlay(s);return;}
+  if(white==='turn over'){animatePlay(s,{kind:'interception',yards:0});return;}
+  if(white==='incomplete'){animatePlay(s,{kind:'incomplete',yards:0});return;}
   if(s.selectedPower==='sack'){
-    consumePower(s,1-s.offense,'sack');
-    applyYards(s,-Math.abs(Number(vals.blue)||5),'QB SACK!');
+    animateYards(s,-Math.abs(Number(vals.blue)||5),'QB SACK!');
     return;
   }
   if(s.selectedPower==='catch'&&vals.yac!==undefined){
-    consumePower(s,s.offense,'catch');
-    applyYards(s,(s.completedPass?.yards??0)+yards,`BIG CATCH! +${vals.yac} yards after catch`);
+    animateYards(s,(s.completedPass?.yards??0)+yards,`BIG CATCH! +${vals.yac} yards after catch`);
     return;
   }
   if(s.offensePlay.includes('Pass')&&!s.selectedPower)completePass(s,yards);
-  else applyYards(s,yards);
+  else animateYards(s,yards);
 }
 async function mutate(env,code,fn){
   for(let i=0;i<4;i++){
@@ -239,6 +275,12 @@ async function api(req,env,url){
       await mutate(env,code,r=>{
         if(r.phase!=='diceReveal'||Date.now()<r.diceReveal.until)return {unchanged:true};
         settleDice(r);
+      });
+    }
+    if(s.phase==='animating'&&Date.now()>=s.playAnimation.startedAt+s.playAnimation.duration){
+      await mutate(env,code,r=>{
+        if(r.phase!=='animating'||Date.now()<r.playAnimation.startedAt+r.playAnimation.duration)return {unchanged:true};
+        finishAnimation(r);
       });
     }
     s=await getRoom(env,code);return json({state:visibleState(s,player)});
@@ -320,10 +362,7 @@ async function api(req,env,url){
       s.selectedPower=id;
       s.powerStartedAt=null;
       if(id==='stuffed'){
-        consumePower(s,player,id);
-        moveSpot(s,0);
-        s.result={headline:'RUN STUFFED!',yards:0,note:'Defense shuts it down at the line.'};
-        finishPlay(s);
+        animatePlay(s,{kind:'stuffed',yards:0,note:'Defense shuts it down at the line.',power:id});
       }else{
         s.pendingDice=[id==='sack'?'blue':'yac'];
         s.rolls={};
@@ -399,6 +438,27 @@ button.play-card[aria-pressed="true"]{outline:2px solid var(--lime);outline-offs
 .matchup-outcome .outcome{color:var(--lime);font-size:20px}
 .matchup-choice{margin:8px 0 0;font-size:16px}
 .locked-card{max-width:215px;margin:12px auto;text-align:left}
+/* Arcade play resolution */
+.resolution-field{position:relative;height:72px;margin:12px 0;border:2px solid #8ab4a0;background:repeating-linear-gradient(90deg,#193f34 0 9.5%,#497968 9.5% 10%);box-shadow:inset 0 0 0 4px #0d2422}
+.resolution-track{position:absolute;inset:0 17px}
+.resolution-start{position:absolute;top:0;bottom:0;left:var(--from);border-left:2px dashed #d7ff4670}
+.resolution-marker{position:absolute;bottom:18px;left:var(--to);animation:field-travel var(--duration) linear var(--delay) both}
+.resolution-sprite{display:block;transform:translateX(-50%) scaleX(var(--direction))}
+.pixel-runner{position:relative;width:24px;height:26px;filter:drop-shadow(2px 2px #031018)}
+.pixel-runner::before{content:'';position:absolute;top:0;left:7px;width:12px;height:8px;background:#ffdda1;box-shadow:0 3px #ff9e62}
+.pixel-runner::after{content:'';position:absolute;left:5px;top:11px;width:15px;height:7px;background:var(--lime);box-shadow:0 3px #719b36}
+.pixel-legs{position:absolute;left:7px;top:21px;width:5px;height:5px;background:#f5f6eb;box-shadow:8px 1px #f5f6eb}
+.pixel-ball{position:absolute;z-index:1;right:0;top:14px;width:9px;height:6px;background:#f2aa6a;box-shadow:inset 0 2px #ffe2a9}
+.resolution-moving .pixel-legs{animation:pixel-stride 145ms steps(2,end) infinite alternate}
+.resolution-flight .resolution-sprite{animation:kick-arc var(--duration) ease-in-out var(--delay) both}
+.resolution-flight .pixel-ball{top:auto;bottom:0;right:-4px}
+@keyframes field-travel{from{left:var(--from)}to{left:var(--to)}}
+@keyframes pixel-stride{to{transform:scaleX(-1)}}
+@keyframes kick-arc{0%,100%{transform:translate(-50%,0)}50%{transform:translate(-50%,-27px)}}
+@media(prefers-reduced-motion:reduce){
+  .resolution-marker,.resolution-flight .resolution-sprite,.resolution-moving .pixel-legs,.result,.die.canroll{animation:none}
+  .ball{transition:none}
+}
 </style></head><body><main id="app"></main><script>
 const POWERS=${JSON.stringify(POWERS)},TEAMS=${JSON.stringify(TEAMS)},PLAYS=${JSON.stringify(PLAYS)},MATRIX=${JSON.stringify(MATRIX)};
 ${PLAY_ART_SCRIPT}
@@ -561,9 +621,20 @@ function nextPlayControls(){
   return '<div class="versus" role="status">'+statuses.map(status=>'<span>'+status+'</span>').join('')+
     '</div><button class="btn" id="next" '+(room.nextReady?.[player]?'disabled':'')+'>Call Next Play</button>';
 }
+function playAnimationPanel(){
+  const {from,to,direction,flight,duration,elapsed}=room.playAnimation;
+  const style='--from:'+from+'%;--to:'+to+'%;--direction:'+direction+
+    ';--duration:'+duration+'ms;--delay:-'+Math.min(duration,elapsed)+'ms';
+  const motion=flight?' resolution-flight':from!==to?' resolution-moving':'';
+  const sprite=flight?'<span class="pixel-ball"></span>':
+    '<span class="pixel-runner"><span class="pixel-legs"></span><span class="pixel-ball"></span></span>';
+  return '<h2>Play in motion</h2><div class="resolution-field'+motion+'" aria-hidden="true" style="'+style+'">'+
+    '<div class="resolution-track"><span class="resolution-start"></span><div class="resolution-marker">'+
+    '<div class="resolution-sprite">'+sprite+'</div></div></div></div>';
+}
 function resultPanel(){let r=room.result||{};return \`<div class="result"><div class="result-tag">\${room.phase==='over'?'FINAL RESULT':'PLAY RESULT'}</div><h1>\${h(r.headline||'PLAY COMPLETE')}</h1><p>\${h(r.note||\`\${r.yards>0?'Ball moves forward':r.yards<0?'Ball moves back':'Ball stays put'}\${r.yards?\` · \${Math.abs(r.yards)} yards\`:''}\`)}</p></div>\${nextPlayControls()}\`}
-function game(){let inside='';if(room.phase==='playing')inside=selectPlay();else if(room.phase==='power')inside=powerPhase();else if(room.phase==='choice')inside=player===room.offense?\`<div class="phase-title"><h2>Take the points?</h2><span class="clock">YOUR CALL</span></div><p class="hint">This matchup gives offense a choice: bank 15 yards or risk the yellow die.</p><div class="row"><button class="btn" data-choice="15">Take 15 yards</button><button class="btn secondary" data-choice="yellow">\${dieIcon("yellow")} Roll yellow</button></div>\`:\`<div class="wait"><span class="spin">◌</span><b>OFFENSE HAS THE CHOICE</b><p class="hint">Take a guaranteed 15 yards or roll the yellow die.</p></div>\`;else if(room.phase==='rolling')inside=rolling();else if(room.phase==='diceReveal')inside=diceRecap();else if(room.phase==='result'||room.phase==='over')inside=resultPanel();else inside=\`<div class="wait"><span class="spin">◌</span><b>WAITING FOR GAME STATE</b></div>\`;
-app.innerHTML=shell(\`<section class="hero" style="margin:18px 0 10px"><div class="eyebrow">\${h(room.code)} · \${room.phase==='over'?'FINAL':\`QUARTER \${room.quarter}\`}</div><h1 style="font-size:43px">Drive <span>on.</span></h1></section>\${scoreboard()}\${revealPanel()}\${room.diceReveal&&room.phase!=='diceReveal'?\`<section class="panel">\${diceRecap()}</section>\`: ''}<section class="panel">\${inside}</section>\${room.phase==='over'?\`<div class="panel"><h2>\${room.winner==='TIE'?'IT’S A TIE':\`\${h(room.players[room.winner]?.team)} WINS!\`}</h2><button class="btn ghost" id="home">Exit match</button></div>\`:\`<button class="btn ghost" id="forfeit" \${forfeiting?'disabled':''}>Forfeit and exit</button>\`}<section class="panel"><div class="eyebrow">GAME FEED</div><div class="log">\${(room.log||[]).map(x=>\`<div>\${h(x.message)}</div>\`).join('')||'<div>Kickoff is almost here…</div>'}</div></section>\`);
+function game(){let inside='';if(room.phase==='playing')inside=selectPlay();else if(room.phase==='power')inside=powerPhase();else if(room.phase==='choice')inside=player===room.offense?\`<div class="phase-title"><h2>Take the points?</h2><span class="clock">YOUR CALL</span></div><p class="hint">This matchup gives offense a choice: bank 15 yards or risk the yellow die.</p><div class="row"><button class="btn" data-choice="15">Take 15 yards</button><button class="btn secondary" data-choice="yellow">\${dieIcon("yellow")} Roll yellow</button></div>\`:\`<div class="wait"><span class="spin">◌</span><b>OFFENSE HAS THE CHOICE</b><p class="hint">Take a guaranteed 15 yards or roll the yellow die.</p></div>\`;else if(room.phase==='rolling')inside=rolling();else if(room.phase==='diceReveal')inside=diceRecap();else if(room.phase==='animating')inside=playAnimationPanel()+(room.diceReveal?diceRecap():'');else if(room.phase==='result'||room.phase==='over')inside=resultPanel();else inside=\`<div class="wait"><span class="spin">◌</span><b>WAITING FOR GAME STATE</b></div>\`;
+app.innerHTML=shell(\`<section class="hero" style="margin:18px 0 10px"><div class="eyebrow">\${h(room.code)} · \${room.phase==='over'?'FINAL':\`QUARTER \${room.quarter}\`}</div><h1 style="font-size:43px">Drive <span>on.</span></h1></section>\${scoreboard()}\${revealPanel()}\${room.diceReveal&&!['diceReveal','animating'].includes(room.phase)?\`<section class="panel">\${diceRecap()}</section>\`: ''}<section class="panel">\${inside}</section>\${room.phase==='over'?\`<div class="panel"><h2>\${room.winner==='TIE'?'IT’S A TIE':\`\${h(room.players[room.winner]?.team)} WINS!\`}</h2><button class="btn ghost" id="home">Exit match</button></div>\`:\`<button class="btn ghost" id="forfeit" \${forfeiting?'disabled':''}>Forfeit and exit</button>\`}<section class="panel"><div class="eyebrow">GAME FEED</div><div class="log">\${(room.log||[]).map(x=>\`<div>\${h(x.message)}</div>\`).join('')||'<div>Kickoff is almost here…</div>'}</div></section>\`);
 document.querySelectorAll('[data-art]').forEach(canvas=>drawPlayArt(canvas,Number(canvas.dataset.art),canvas.dataset.defense==='true'));
 const selectionCode=room.code,selectionStart=room.pickStartedAt;
 const activeSelection=()=>room?.phase==='playing'&&room.code===selectionCode&&room.pickStartedAt===selectionStart&&!transitioning&&!playWindowClosed();
