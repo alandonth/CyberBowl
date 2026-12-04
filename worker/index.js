@@ -38,7 +38,15 @@ function fieldPosition(spot){
   if(spot===50)return 'Midfield';
   return spot<50?`Own ${spot}`:`Opponent ${100-spot}`;
 }
-function visibleState(s,player){const offer=s.phase==='power'?powerOffer(s):null;return {...s,fieldPosition:fieldPosition(s.spot),matchup:s.phase==='playing'||s.phase==='lobby'?null:s.matchup??playMatchup(s),offeredPower:offer?.player===player?offer.id:null,viewer:player,picks:s.phase==='playing'?{[player]:s.picks?.[player]}:s.picks,players:s.players.map((p,i)=>({...p,powers:s.phase==='lobby'||i===player?p.powers:[],used:p.used||[]}))};}
+function rollerFor(s,die){
+  // All other table losses are fixed yardage and never request a die.
+  return die!=='white'&&s.selectedPower==='sack'?1-s.offense:s.offense;
+}
+function visibleState(s,player){
+  const offer=s.phase==='power'?powerOffer(s):null;
+  const diceRollers=s.phase==='rolling'?Object.fromEntries(s.pendingDice.map(die=>[die,rollerFor(s,die)])):{};
+  return {...s,diceRollers,fieldPosition:fieldPosition(s.spot),matchup:s.phase==='playing'||s.phase==='lobby'?null:s.matchup??playMatchup(s),offeredPower:offer?.player===player?offer.id:null,viewer:player,picks:s.phase==='playing'?{[player]:s.picks?.[player]}:s.picks,players:s.players.map((p,i)=>({...p,powers:s.phase==='lobby'||i===player?p.powers:[],used:p.used||[]}))};
+}
 function pushLog(s,message){s.log.unshift({message,at:Date.now()});s.log=s.log.slice(0,14);}
 function moveSpot(s,yards){
   const next=s.spot+yards;
@@ -302,6 +310,7 @@ async function api(req,env,url){
     }
     if(url.pathname==='/api/roll'){
       if(s.phase!=='rolling'||!s.pendingDice.includes(body.die)||s.rolls[body.die]!==undefined)return {error:'That die cannot be rolled right now.'};
+      if(player!==rollerFor(s,body.die))return {error:'Your opponent rolls this die.',status:403};
       const faces=DICE[body.die==='yac'?'blue':body.die];if(!faces)return {error:'Unknown die.'};s.rolls[body.die]=faces[Math.floor(Math.random()*faces.length)];pushLog(s,`${body.die.toUpperCase()} DICE · ${s.rolls[body.die]}`);revealDiceIfReady(s);return;
     }
     if(url.pathname==='/api/special'){
@@ -469,13 +478,16 @@ function powerPhase(){
     (card?'<div class="powers"><button class="power" data-use="' + card.id + '"><b>' + card.name + '</b><small>' + card.detail + '</small></button></div><button class="btn secondary" id="passpower">Decline power card</button>':
       '<div class="wait">Waiting for the other team to decide…</div>');
 }
-function diceFaces(dice,rolls,canRoll=false){
+function diceFaces(dice,rolls,rollers={}){
   const labels={blue:'BLUE',red:'RED',yellow:'YELLOW',white:'PASSING',yac:'YAC'};
   const passing={catch:'Catch','turn over':'Turnover',incomplete:'Incomplete'};
   return '<div class="rolls">'+dice.map(die=>{
     const face=rolls[die];
     const label=dieIcon(die==='yac'?'blue':die)+' '+labels[die]+' DIE';
-    if(canRoll&&face===undefined)return '<button class="die canroll" data-die="'+die+'"><span class="face">TAP TO ROLL</span><small>'+label+'</small></button>';
+    if(face===undefined){
+      if(rollers[die]===player)return '<button class="die canroll" data-die="'+die+'"><span class="face">TAP TO ROLL</span><small>'+label+'</small></button>';
+      return '<button class="die" disabled><span class="face">WAITING</span><small>'+label+'</small></button>';
+    }
     const display=die==='white'?passing[face]:face+' YDS';
     return '<div class="die rolled"><span class="face">'+h(display)+'</span><small>'+label+'</small></div>';
   }).join('')+'</div>';
@@ -486,8 +498,10 @@ function diceRecap(){
     '<div class="matchup-outcome"><span>Distance total</span><strong class="outcome">'+total+' YDS</strong></div></div>';
 }
 function rolling(){
+  const canRoll=room.pendingDice.some(die=>room.rolls[die]===undefined&&room.diceRollers[die]===player);
+  const hint=canRoll?'Tap each glowing die to roll.':'Waiting for your opponent to roll.';
   return '<div class="phase-title"><h2>Roll the dice</h2><span class="clock">SHARED ROLL</span></div>'+
-    '<p class="hint">Tap each glowing die. One roll, visible to both players.</p>'+diceFaces(room.pendingDice,room.rolls,true);
+    '<p class="hint">'+hint+'</p>'+diceFaces(room.pendingDice,room.rolls,room.diceRollers);
 }
 function exitMatch(message=''){
   localStorage.removeItem('cyberbowl-room');
