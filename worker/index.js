@@ -641,16 +641,9 @@ function selectPlay(){
 function powerPhase(){
   const secs=Math.max(0,POWER_WINDOW_MS/1000-Math.floor((Date.now()-(room.powerStartedAt||Date.now()))/1000));
   const card=POWERS.find(p=>p.id===room.offeredPower);
-  const clock='<span class="clock">0:'+String(secs).padStart(2,'0')+'</span>';
   const completion=room.completedPass?'<p class="hint">Pass complete · '+room.completedPass.yards+' YDS</p>':'';
-  return '<div class="phase-title"><h2>Power play?</h2>'+clock+'</div>'+completion+
-    (card?'<button type="button" class="btn secondary" id="open-powers" aria-haspopup="dialog"'+(secs===0?' disabled':'')+
-      '>Power-Ups <span class="power-count" aria-label="1 eligible card">1</span></button>'+
-      '<dialog class="panel power-dialog" id="power-dialog" aria-labelledby="power-title">'+
-      '<div class="phase-title"><h2 id="power-title">Power-Ups</h2>'+clock+'</div>'+
-      '<div class="powers"><button type="button" class="power" data-use="'+card.id+'"><b>Use '+card.name+
-      '</b><small>'+card.detail+'</small></button></div>'+
-      '<form method="dialog"><button class="btn ghost" autofocus>Close</button></form></dialog>':
+  return '<div class="phase-title"><h2>Power play?</h2><span class="clock">0:' + String(secs).padStart(2,'0') + '</span></div>' + completion +
+    (card?'<div class="powers"><button class="power" data-use="' + card.id + '"><b>' + card.name + '</b><small>' + card.detail + '</small></button></div><button class="btn secondary" id="passpower">Decline power card</button>':
       '<div class="wait">Waiting for the other team to decide…</div>');
 }
 function diceFaces(dice,rolls,rollers={}){
