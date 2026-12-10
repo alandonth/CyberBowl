@@ -4,7 +4,7 @@ const TEAMS = ['New York','Miami','Washington','Los Angeles','Dallas','Minnesota
 const PLAYS = ['Run Left','Run Right','Short Pass','Long Pass'];
 const POWERS = [
   {id:'stuffed',name:'RUN STUFFED',line:'Stop a run cold',detail:'If the opponent runs, force no gain.'},
-  {id:'sack',name:'QB SACK!',line:'Bring the heat',detail:'On a Long Pass, roll blue for yards lost.'},
+  {id:'sack',name:'QB SACK!',line:'Bring the heat',detail:'After a completed pass longer than 15 yards, roll blue for yards lost from the original line of scrimmage.'},
   {id:'catch',name:'BIG CATCH!',line:'Take it to the house',detail:'After a completed pass, roll blue for extra yards.'}
 ];
 // Rows are Defense; columns are Offense, matching the physical card alignment.
@@ -39,6 +39,13 @@ function kickoff(s){
   const first=s.quarterOpeners[0];
   pushLog(s,`KICKOFF · ${s.players[first].team} opens Q1 and Q2. ${s.players[1-first].team} opens Q3 and Q4.`);
 }
+const TOSS_PAUSE_MS = 1800;
+function flipCoin(s){
+  const toss=s.coinToss;
+  toss.face=Math.random()<0.5?'heads':'tails';
+  toss.winner=toss.face===toss.call?1:0;
+  pushLog(s,`COIN TOSS · ${s.players[toss.caller].name} called ${toss.call}. ${toss.face.toUpperCase()} · ${s.players[toss.winner].name} wins the toss.`);
+}
 function playMatchup(s){
   const offense=PLAYS.indexOf(s.offensePlay),defense=PLAYS.indexOf(s.defensePlay);
   return offense<0||defense<0?null:{offense,defense,cell:MATRIX[defense][offense]};
@@ -71,7 +78,7 @@ function moveSpot(s,yards){
   if(s.down>4){pushLog(s,`Turnover on downs · ${s.players[s.offense].team} stopped at ${fieldPosition(s.spot)}`);nextPossession(s,{onDowns:true});return 'TURNOVER ON DOWNS';}
   return yards>0?`${yards} YARD GAIN!`:yards<0?`${Math.abs(yards)} YARD LOSS!`:'NO GAIN!';
 }
-function nextPossession(s,{nextSpot=25,onDowns=false,receivingKick=false}={}){
+function nextPossession(s,{nextSpot=25,onDowns=false,receiving=false}={}){
   const previousQuarter=s.quarter;
   if(s.possession===1){
     if(s.quarter===4){s.phase='over';s.winner=s.score[0]===s.score[1]?'TIE':s.score[0]>s.score[1]?0:1;pushLog(s,'FINAL WHISTLE');return;}
@@ -80,7 +87,7 @@ function nextPossession(s,{nextSpot=25,onDowns=false,receivingKick=false}={}){
     if(s.quarter===3)s.players.forEach(p=>p.used=[]);
     const opener=s.quarterOpeners?.[s.quarter-1];
     if(opener!==undefined)s.offense=opener;
-    else if(s.quarter===3||onDowns||receivingKick)s.offense=1-s.offense;
+    else if(s.quarter===3||onDowns||receiving)s.offense=1-s.offense;
   }else{
     s.possession=1;
     s.offense=1-s.offense;
@@ -94,8 +101,12 @@ const POWER_WINDOW_MS = 8000;
 const PICK_WINDOW_MS = 20000;
 function powerOffer(s){
   if(s.selectedPower)return null;
+  const defender=s.players[1-s.offense];
+  if(s.completedPass?.yards>15&&!s.sackDeclined&&defender.powers.includes('sack')&&!defender.used?.includes('sack')){
+    return {id:'sack',player:1-s.offense};
+  }
   const player=s.completedPass?s.offense:1-s.offense;
-  const id=s.completedPass?'catch':s.offensePlay?.startsWith('Run')?'stuffed':s.offensePlay==='Long Pass'?'sack':null;
+  const id=s.completedPass?'catch':s.offensePlay?.startsWith('Run')?'stuffed':null;
   const {powers,used}=s.players[player];
   return powers.includes(id)&&!used?.includes(id)?{id,player}:null;
 }
@@ -117,7 +128,12 @@ function completePass(s,yards,note=''){
   if(!openPowerWindow(s))animateYards(s,yards,note);
 }
 function declinePower(s){
+  const offer=powerOffer(s);
   s.powerStartedAt=null;
+  if(offer?.id==='sack'){
+    s.sackDeclined=true;
+    if(openPowerWindow(s))return;
+  }
   if(s.completedPass)animateYards(s,s.completedPass.yards,s.completedPass.note);
   else resolveTable(s);
 }
@@ -155,10 +171,13 @@ function animatePlay(s,resolution){
 }
 function finishAnimation(s){
   const {kind,yards,note,power}=s.pendingResolution;
+  if(power==='sack'&&!(s.completedPass?.yards>15)){resumeUnsackedPass(s);return;}
   if(kind==='punt'||kind==='fieldGoal'){settleSpecial(s,kind,yards);return;}
   if(kind==='interception'){
-    pushLog(s,'INTERCEPTION!');
-    finishPossessionWithResult(s,{headline:'TURNOVER!',yards:0,note:'Defense intercepts the pass.'});
+    const catchSpot=Math.min(100,s.spot+yards);
+    const note=`Defense intercepts the pass at ${s.players[s.offense].team}’s ${fieldPosition(catchSpot).toLowerCase()}.`;
+    pushLog(s,`INTERCEPTION · ${note}`);
+    finishPossessionWithResult(s,{headline:'TURNOVER!',yards,note},{nextSpot:100-catchSpot,receiving:true});
     return;
   }
   if(kind==='incomplete'){
@@ -175,6 +194,7 @@ function finishAnimation(s){
 function finishPlay(s){
   s.playAnimation=null;
   s.pendingResolution=null;
+  s.sackDeclined=false;
   if(s.phase!=='over'){
     s.phase='result';
     s.resultId=s.version+1;
@@ -207,7 +227,7 @@ function settleSpecial(s,kind,yards){
       finishPossessionWithResult(s,{headline:'FIELD GOAL!',yards:0,note:`${yards} yards on the dice · 3 points`});
     }else{
       pushLog(s,'FIELD GOAL MISSED');
-      finishPossessionWithResult(s,{headline:'NO GOOD!',yards:0,note:`${yards} yards on the dice · missed field goal`},{nextSpot:100-s.spot,receivingKick:true});
+      finishPossessionWithResult(s,{headline:'NO GOOD!',yards:0,note:`${yards} yards on the dice · missed field goal`},{nextSpot:100-s.spot,receiving:true});
     }
     return;
   }
@@ -215,7 +235,7 @@ function settleSpecial(s,kind,yards){
     const landing=s.spot+yards,touchback=landing>=100;
     const quarter=s.quarter;
     pushLog(s,`PUNT · ${yards} yards`);
-    nextPossession(s,{nextSpot:touchback?25:100-landing,receivingKick:true});
+    nextPossession(s,{nextSpot:touchback?25:100-landing,receiving:true});
     const distance=touchback?`${yards}-yard punt reaches the goal line.`:`${yards}-yard punt lands at ${fieldPosition(landing)}.`;
     const receiver=s.players[s.offense];
     s.result={
@@ -225,6 +245,14 @@ function settleSpecial(s,kind,yards){
     finishPlay(s);
     return;
   }
+}
+function resumeUnsackedPass(s){
+  // A saved match may already be resolving a sack selected before its pass roll.
+  s.selectedPower=null;
+  s.diceReveal=null;
+  s.playAnimation=null;
+  s.pendingResolution=null;
+  resolveTable(s);
 }
 function settleDice(s){
   const vals=s.rolls,white=vals.white,yards=distanceTotal(vals);
@@ -236,10 +264,11 @@ function settleDice(s){
     team.used=(team.used||[]).filter(id=>id!=='catch');
     s.selectedPower=null;
   }
-  if(white==='turn over'){animatePlay(s,{kind:'interception',yards:0});return;}
+  if(white==='turn over'){animatePlay(s,{kind:'interception',yards:yards-(vals.yac??0)});return;}
   if(white==='incomplete'){animatePlay(s,{kind:'incomplete',yards:0});return;}
   if(s.selectedPower==='sack'){
-    animateYards(s,-Math.abs(Number(vals.blue)||5),'QB SACK!');
+    if(!(s.completedPass?.yards>15)){resumeUnsackedPass(s);return;}
+    animateYards(s,vals.blue===0?0:-vals.blue,'QB SACK!');
     return;
   }
   if(s.selectedPower==='catch'&&vals.yac!==undefined){
@@ -277,13 +306,22 @@ async function api(req,env,url){
     const joined=await mutate(env,code,s=>{
       if(s.players[1].name||s.phase!=='lobby')return {error:'That game already has two players.',status:409};
       s.players[1]={id:'p2',name:cleanName(body.name),team:'',powers:[],ready:false};
-      s.phase='coinToss';
     });
     return joined.error?json({error:joined.error},joined.status):json({code,player:1,state:visibleState(joined.state,1)});
   }
   if(url.pathname==='/api/state'){
     const code=url.searchParams.get('code')||'',player=Number(url.searchParams.get('player'));let s=await getRoom(env,code);if(!s)return json({error:'Game code not found.'},404);
-    if(s.phase==='playing'&&s.pickStartedAt&&Date.now()-s.pickStartedAt>=PICK_WINDOW_MS){
+    if(s.phase==='coinToss'&&s.coinToss&&!s.coinToss.face&&Date.now()>=s.coinToss.flipAt){
+      await mutate(env,code,r=>{
+        if(r.phase!=='coinToss'||!r.coinToss?.flipAt||r.coinToss.face||Date.now()<r.coinToss.flipAt)return {unchanged:true};
+        flipCoin(r);
+      });
+    }else if(s.phase==='coinToss'&&s.coinToss?.kickoffAt&&Date.now()>=s.coinToss.kickoffAt){
+      await mutate(env,code,r=>{
+        if(r.phase!=='coinToss'||!r.coinToss?.kickoffAt||Date.now()<r.coinToss.kickoffAt)return {unchanged:true};
+        kickoff(r);
+      });
+    }else if(s.phase==='playing'&&s.pickStartedAt&&Date.now()-s.pickStartedAt>=PICK_WINDOW_MS){
       await mutate(env,code,r=>{
         if(r.phase!=='playing'||Date.now()-r.pickStartedAt<PICK_WINDOW_MS)return {unchanged:true};
         for(let p=0;p<2;p++)if(!r.picks[p])r.picks[p]=PLAYS[Math.floor(Math.random()*PLAYS.length)];
@@ -330,6 +368,7 @@ async function api(req,env,url){
     if(url.pathname==='/api/setup'){
       if(s.phase!=='lobby')return {error:'The game has already started.'};
       if(!s.players[1].name)return {error:'Wait for the other player to join.'};
+      if(s.players[player].ready)return {unchanged:true};
       const team=TEAMS.includes(body.team)?body.team:null,powers=Array.isArray(body.powers)?body.powers.filter(x=>POWERS.some(p=>p.id===x)).slice(0,2):[];
       if(!team||powers.length!==2)return {error:'Choose a team and exactly two power cards.'};
       if(s.players[1-player].team===team)return {error:'Each player needs a different team.'};
@@ -346,14 +385,11 @@ async function api(req,env,url){
       if(s.phase!=='coinToss'||s.coinToss)return {error:'The coin toss is closed.'};
       const call=body.call;
       if(!['heads','tails'].includes(call))return {error:'Call heads or tails.'};
-      const face=Math.random()<0.5?'heads':'tails';
-      const winner=face===call?1:0;
-      s.coinToss={caller:player,call,face,winner};
-      pushLog(s,`COIN TOSS · ${s.players[player].name} called ${call}. ${face.toUpperCase()} · ${s.players[winner].name} wins the toss.`);
+      s.coinToss={caller:player,call,flipAt:Date.now()+TOSS_PAUSE_MS};
       return;
     }
     if(url.pathname==='/api/toss-choice'){
-      if(s.phase!=='coinToss'||!s.coinToss)return {error:'The toss choice is closed.'};
+      if(s.phase!=='coinToss'||!s.coinToss?.face||s.coinToss.choice)return {error:'The toss choice is closed.'};
       if(player!==s.coinToss.winner)return {error:'Only the toss winner chooses which half to open.'};
       const choice=body.choice;
       if(!['receive','defer'].includes(choice))return {error:'Choose to receive or defer.'};
@@ -362,7 +398,7 @@ async function api(req,env,url){
       s.quarterOpeners=[first,first,1-first,1-first];
       s.offense=s.quarterOpeners[0];
       pushLog(s,`COIN TOSS · ${s.players[player].name} ${choice==='receive'?'chose to receive in the first half':'deferred to the second half'}.`);
-      if(s.players.every(p=>p.ready))kickoff(s);
+      if(s.players.every(p=>p.ready))s.coinToss.kickoffAt=Date.now()+TOSS_PAUSE_MS;
       else s.phase='lobby';
       return;
     }
@@ -486,11 +522,15 @@ button.play-card[aria-pressed="true"]{outline:2px solid var(--lime);outline-offs
   .resolution-marker,.resolution-flight .resolution-sprite,.resolution-moving .pixel-legs,.result,.die.canroll{animation:none}
   .ball{transition:none}
 }
+dialog.power-dialog{width:min(420px,calc(100% - 32px));max-height:calc(100dvh - 32px);margin:auto;color:var(--white)}
+dialog.power-dialog::backdrop{background:#020811b8}
+.power-dialog .power{min-height:52px}
+.power-count{display:inline-block;margin-left:6px;padding:2px 5px;background:var(--lime);color:var(--bg)}
 </style></head><body><main id="app"></main><script>
 const POWERS=${JSON.stringify(POWERS)},TEAMS=${JSON.stringify(TEAMS)},PLAYS=${JSON.stringify(PLAYS)},MATRIX=${JSON.stringify(MATRIX)};
 ${PLAY_ART_SCRIPT}
 let room=null,player=0,busy=false,polling=false,pollFailures=0,toastTimer=null,forfeiting=false,playDraft=null,transitioning=false;
-const PICK_WINDOW_MS=${PICK_WINDOW_MS};
+const PICK_WINDOW_MS=${PICK_WINDOW_MS},POWER_WINDOW_MS=${POWER_WINDOW_MS};
 const app=document.querySelector('#app'),saved=JSON.parse(localStorage.getItem('cyberbowl-room')||'null');
 const h=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const api=async(path,body)=>{const r=await fetch('/api/'+path,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({...body,code:room?.code,player})});const d=await r.json();if(!r.ok)throw Error(d.error||'Something went wrong');if(room&&d.state?.code===room.code&&d.state.version>=room.version){room=d.state;render()}return d};
@@ -502,7 +542,7 @@ document.querySelector('#join').onclick=async()=>{try{const r=await fetch('/api/
 }
 function save(){localStorage.setItem('cyberbowl-room',JSON.stringify({code:room.code,player}))}
 function inviteBox(){return \`<div class="eyebrow">GAME \${h(room.code)}</div><div class="codebox"><div><div class="hint">INVITE CODE</div><div class="code">\${h(room.code)}</div></div><button class="btn ghost" id="share" style="width:auto;min-height:40px;padding:9px 12px;font-size:14px">Share</button></div>\`}
-function selectedSetup(){const me=room.players[player];return \`<section class="panel">\${inviteBox()}<h2>Choose your team</h2><p class="hint">City teams only. Your opponent will choose a different team.</p><div class="team-grid">\${TEAMS.map(t=>\`<button class="team \${me.team===t?'selected':''}" data-team="\${h(t)}">\${h(t)}</button>\`).join('')}</div><div class="divider"></div><h2>Pick two power cards</h2><p class="hint">Choose 2 of 3. A card is used once per half.</p><div class="powers">\${POWERS.map(p=>\`<button class="power \${me.powers.includes(p.id)?'selected':''}" data-power="\${p.id}"><b>\${p.name}</b><small>\${p.detail}</small></button>\`).join('')}</div><button class="btn" id="ready" \${me.ready?'disabled':''}>\${me.ready?'You are ready ✓':'Lock in team & powers'}</button><div class="divider"></div>\${room.players.map((p,i)=>\`<div class="versus"><span>\${h(p.name||'Waiting for opponent')}</span><span class="vs">\${p.ready?\`READY · \${h(p.team)}\`:'CHOOSING…'}</span></div>\`).join('')}<p class="hint">\${room.players[1].name?'Both players lock in to kick off.':'Share the code to start the coin toss when your opponent joins.'}</p><button class="btn ghost" id="leave">Leave match</button></section>\`}
+function selectedSetup(){const me=room.players[player];return \`<section class="panel">\${inviteBox()}<h2>Choose your team</h2><p class="hint">City teams only. Your opponent will choose a different team.</p><div class="team-grid">\${TEAMS.map(t=>\`<button class="team \${me.team===t?'selected':''}" data-team="\${h(t)}">\${h(t)}</button>\`).join('')}</div><div class="divider"></div><h2>Pick two power cards</h2><p class="hint">Choose 2 of 3. A card is used once per half.</p><div class="powers">\${POWERS.map(p=>\`<button class="power \${me.powers.includes(p.id)?'selected':''}" data-power="\${p.id}"><b>\${p.name}</b><small>\${p.detail}</small></button>\`).join('')}</div><button class="btn" id="ready" \${me.ready?'disabled':''}>\${me.ready?'You are ready ✓':'Lock in team & powers'}</button><div class="divider"></div>\${room.players.map((p,i)=>\`<div class="versus"><span>\${h(p.name||'Waiting for opponent')}</span><span class="vs">\${p.ready?\`READY · \${h(p.team)}\`:'CHOOSING…'}</span></div>\`).join('')}<p class="hint">\${room.players[1].name?'Both players lock in to continue.':'Share the code so your opponent can join.'}</p><button class="btn ghost" id="leave">Leave match</button></section>\`}
 function setupTossSummary(){
   const toss=room.coinToss;
   if(!toss?.choice)return '';
@@ -513,7 +553,7 @@ function setupTossSummary(){
     h(room.players[first].name)+' opens Q1 and Q2. '+h(room.players[1-first].name)+' opens Q3 and Q4.</p></section>';
 }
 function setup(){const joined=Boolean(room.players[1].name);app.innerHTML=shell(joined?\`<section class="hero" style="margin-top:23px"><div class="eyebrow">HEAD-TO-HEAD · INVITE ONLY</div><h1>Pick your<br><span>side.</span></h1><p>Choose your city and two power cards before kickoff.</p></section>\${setupTossSummary()}\${selectedSetup()}\`:'<section class="panel"><h2>Invite the away player</h2>'+inviteBox()+
-    '<p class="hint">The coin toss starts when they join.</p><button class="btn ghost" id="leave">Leave match</button></section>');document.querySelector('#share').onclick=async()=>{const url=location.href;try{if(navigator.share)await navigator.share({title:'Join my CyberBowl',text:\`Join my game with code \${room.code}\`,url});else{await navigator.clipboard.writeText(\`Join my CyberBowl: \${room.code} · \${url}\`);toast('Invite copied to clipboard')}}catch{}};document.querySelector('#leave').onclick=()=>exitMatch();if(!joined)return;document.querySelectorAll('[data-team]').forEach(b=>b.onclick=()=>{room.players[player].team=b.dataset.team;render()});document.querySelectorAll('[data-power]').forEach(b=>b.onclick=()=>{let a=room.players[player].powers||[],id=b.dataset.power;if(a.includes(id))a=a.filter(x=>x!==id);else if(a.length<2)a=[...a,id];else toast('Choose exactly two cards');room.players[player].powers=a;render()});document.querySelector('#ready').onclick=async()=>{try{if(!room.players[player].team||room.players[player].powers.length!==2)return toast('Choose a team and two power cards first');await api('setup',{team:room.players[player].team,powers:room.players[player].powers})}catch(e){toast(e.message)}}}
+    '<p class="hint">You’ll choose teams after they join.</p><button class="btn ghost" id="leave">Leave match</button></section>');document.querySelector('#share').onclick=async()=>{const url=location.href;try{if(navigator.share)await navigator.share({title:'Join my CyberBowl',text:\`Join my game with code \${room.code}\`,url});else{await navigator.clipboard.writeText(\`Join my CyberBowl: \${room.code} · \${url}\`);toast('Invite copied to clipboard')}}catch{}};document.querySelector('#leave').onclick=()=>exitMatch();if(!joined)return;document.querySelectorAll('[data-team]').forEach(b=>b.onclick=()=>{room.players[player].team=b.dataset.team;render()});document.querySelectorAll('[data-power]').forEach(b=>b.onclick=()=>{let a=room.players[player].powers||[],id=b.dataset.power;if(a.includes(id))a=a.filter(x=>x!==id);else if(a.length<2)a=[...a,id];else toast('Choose exactly two cards');room.players[player].powers=a;render()});document.querySelector('#ready').onclick=async()=>{try{if(!room.players[player].team||room.players[player].powers.length!==2)return toast('Choose a team and two power cards first');await api('setup',{team:room.players[player].team,powers:room.players[player].powers})}catch(e){toast(e.message)}}}
 function scoreboard(){const a=room.players[0],b=room.players[1],off=room.players[room.offense],movingRight=room.offense===0,pct=Math.max(0,Math.min(100,movingRight?room.spot:100-room.spot));return \`<section class="scoreboard"><div class="scoretop"><span>QUARTER \${room.quarter}</span><span>POSSESSION \${room.possession+1} / 2</span></div><div class="scores"><div class="club \${room.offense===0?'off':''}">\${h(a.team||a.name)}<strong>\${room.score[0]}</strong></div><div class="dash">:</div><div class="club \${room.offense===1?'off':''}">\${h(b.team||b.name)}<strong>\${room.score[1]}</strong></div></div><div class="fieldbar"><div class="ball" style="left:\${pct}%"></div></div><div class="endlabels"><span>\${movingRight?'OWN GOAL':'GOAL LINE'}</span><span>50 YD</span><span>\${movingRight?'GOAL LINE':'OWN GOAL'}</span></div><div class="game-meta"><div class="metric"><small>DOWN</small><b>\${['','1ST','2ND','3RD','4TH'][room.down]||'1ST'}</b></div><div class="metric"><small>TO GO</small><b>\${Math.max(0,room.firstDown-room.spot)} YDS</b></div><div class="metric metric-spot"><small>AT THE</small><b>\${h(room.fieldPosition)}</b></div></div><div class="versus"><span>\${h(off.team)} has the ball</span><span class="vs">\${h(room.players[1-room.offense].team)} ON D</span></div></section>\`}
 function dieIcon(die){
   const name=die==='white'?'Passing':die[0].toUpperCase()+die.slice(1);
@@ -599,11 +639,18 @@ function selectPlay(){
     '</div><button type="button" class="btn" id="lock-play" disabled>Lock In Play</button>';
 }
 function powerPhase(){
-  const secs=Math.max(0,8-Math.floor((Date.now()-(room.powerStartedAt||Date.now()))/1000));
+  const secs=Math.max(0,POWER_WINDOW_MS/1000-Math.floor((Date.now()-(room.powerStartedAt||Date.now()))/1000));
   const card=POWERS.find(p=>p.id===room.offeredPower);
+  const clock='<span class="clock">0:'+String(secs).padStart(2,'0')+'</span>';
   const completion=room.completedPass?'<p class="hint">Pass complete · '+room.completedPass.yards+' YDS</p>':'';
-  return '<div class="phase-title"><h2>Power play?</h2><span class="clock">0:' + String(secs).padStart(2,'0') + '</span></div>' + completion +
-    (card?'<div class="powers"><button class="power" data-use="' + card.id + '"><b>' + card.name + '</b><small>' + card.detail + '</small></button></div><button class="btn secondary" id="passpower">Decline power card</button>':
+  return '<div class="phase-title"><h2>Power play?</h2>'+clock+'</div>'+completion+
+    (card?'<button type="button" class="btn secondary" id="open-powers" aria-haspopup="dialog"'+(secs===0?' disabled':'')+
+      '>Power-Ups <span class="power-count" aria-label="1 eligible card">1</span></button>'+
+      '<dialog class="panel power-dialog" id="power-dialog" aria-labelledby="power-title">'+
+      '<div class="phase-title"><h2 id="power-title">Power-Ups</h2>'+clock+'</div>'+
+      '<div class="powers"><button type="button" class="power" data-use="'+card.id+'"><b>Use '+card.name+
+      '</b><small>'+card.detail+'</small></button></div>'+
+      '<form method="dialog"><button class="btn ghost" autofocus>Close</button></form></dialog>':
       '<div class="wait">Waiting for the other team to decide…</div>');
 }
 function diceFaces(dice,rolls,rollers={}){
@@ -692,7 +739,21 @@ document.querySelectorAll('[data-special]').forEach(button=>button.onclick=()=>{
   if(activeSelection())return playTransition('special',{action:button.dataset.special,pickStartedAt:selectionStart});
 });
 updatePlayControls();
-document.querySelectorAll('[data-use]').forEach(b=>b.onclick=async()=>{try{await api('power',{id:b.dataset.use,powerStartedAt:room.powerStartedAt})}catch(e){toast(e.message)}});const pass=document.querySelector('#passpower');if(pass)pass.onclick=async()=>{try{await api('power',{id:null,powerStartedAt:room.powerStartedAt})}catch(e){toast(e.message)}};document.querySelectorAll('[data-die]').forEach(b=>b.onclick=async()=>{try{await api('roll',{die:b.dataset.die})}catch(e){toast(e.message)}});document.querySelectorAll('[data-choice]').forEach(b=>b.onclick=async()=>{try{await api('choose',{choice:b.dataset.choice})}catch(e){toast(e.message)}});const nx=document.querySelector('#next');
+const openPowers=document.querySelector('#open-powers');
+if(openPowers){
+  const dialog=document.querySelector('#power-dialog');
+  const start=room.powerStartedAt;
+  const currentOffer=()=>room?.phase==='power'&&room.code===selectionCode&&room.powerStartedAt===start&&Date.now()-start<POWER_WINDOW_MS;
+  openPowers.onclick=()=>{if(currentOffer()&&!dialog.open)dialog.showModal();};
+  const card=dialog.querySelector('[data-use]');
+  card.onclick=async()=>{
+    if(!currentOffer()||transitioning)return;
+    card.disabled=true;
+    try{await playTransition('power',{id:card.dataset.use,powerStartedAt:start});}
+    finally{card.disabled=false;}
+  };
+}
+document.querySelectorAll('[data-die]').forEach(b=>b.onclick=async()=>{try{await api('roll',{die:b.dataset.die})}catch(e){toast(e.message)}});document.querySelectorAll('[data-choice]').forEach(b=>b.onclick=async()=>{try{await api('choose',{choice:b.dataset.choice})}catch(e){toast(e.message)}});const nx=document.querySelector('#next');
 const resultId=room.resultId??room.version;
 if(nx){
   nx.disabled=transitioning||Boolean(room.nextReady?.[player]);
@@ -711,14 +772,18 @@ function coinTossScreen(){
     content=player===1
       ? '<p class="hint">Call heads or tails. The winner chooses which half to open on offense.</p><div class="row"><button class="btn" data-toss="heads">Heads</button><button class="btn secondary" data-toss="tails">Tails</button></div>'
       : '<div class="wait">Waiting for '+h(room.players[1].name)+' to call heads or tails.</div>';
+  }else if(!toss.face){
+    content='<div class="result" role="status"><div class="result-tag">'+h(room.players[toss.caller].name)+
+      ' called</div><h1>'+h(toss.call)+'</h1><p>The coin will flip in a moment.</p></div>';
   }else{
     const winner=room.players[toss.winner];
     content='<div class="result" role="status"><div class="result-tag">'+h(room.players[toss.caller].name)+' called '+h(toss.call)+'</div><h1>'+h(toss.face)+'</h1><p>'+h(winner.name)+' wins the toss.</p></div>';
-    content+=player===toss.winner
+    content+=toss.choice?setupTossSummary()+'<p class="hint" role="status">Kickoff is next.</p>':player===toss.winner
       ? '<p class="hint">Choose when your team opens on offense.</p><div class="row"><button class="btn" data-toss-choice="receive">Receive first</button><button class="btn secondary" data-toss-choice="defer">Defer to second half</button></div>'
       : '<div class="wait">Waiting for '+h(winner.name)+' to choose which half to open.</div>';
   }
-  app.innerHTML=shell('<section class="panel"><h2>Coin toss</h2>'+content+'</section><button class="btn ghost" id="forfeit">Forfeit and exit</button>');
+  const matchup=room.players.map(p=>h(p.team||p.name)).join(' vs ');
+  app.innerHTML=shell('<section class="panel"><h2>Coin toss</h2><p class="hint">'+matchup+'</p>'+content+'</section><button class="btn ghost" id="forfeit">Forfeit and exit</button>');
   const bind=(selector,path,key,dataset)=>document.querySelectorAll(selector).forEach(button=>button.onclick=async()=>{
     button.disabled=true;
     try{await playTransition(path,{[key]:button.dataset[dataset]});}
@@ -787,7 +852,17 @@ async function poll(){
   }finally{polling=false;}
 }
 if(saved)resumeMatch(saved);else landing();
-setInterval(poll,900);setInterval(()=>{const c=document.querySelector('.clock');if(c&&room&&['playing','power'].includes(room.phase)){const total=room.phase==='playing'?PICK_WINDOW_MS/1000:8,start=room.phase==='playing'?room.pickStartedAt:room.powerStartedAt;let s=Math.max(0,total-Math.floor((Date.now()-(start||Date.now()))/1000));c.textContent=\`0:\${String(s).padStart(2,'0')}\`;if(room.phase==='playing'&&s===0)updatePlayControls()}},250);
+setInterval(poll,900);setInterval(()=>{const c=document.querySelector('.clock');if(c&&room&&['playing','power'].includes(room.phase)){const total=room.phase==='playing'?PICK_WINDOW_MS/1000:POWER_WINDOW_MS/1000,start=room.phase==='playing'?room.pickStartedAt:room.powerStartedAt;let s=Math.max(0,total-Math.floor((Date.now()-(start||Date.now()))/1000));const timeText=\`0:\${String(s).padStart(2,'0')}\`;c.textContent=timeText;
+  if(room.phase==='playing'&&s===0)updatePlayControls();
+  if(room.phase==='power'){
+    const dialog=document.querySelector('#power-dialog');
+    if(dialog)dialog.querySelector('.clock').textContent=timeText;
+    if(s===0){
+      if(dialog?.open)dialog.close();
+      const button=document.querySelector('#open-powers');
+      if(button)button.disabled=true;
+    }
+  }}},250);
 if('serviceWorker'in navigator)navigator.serviceWorker.register('/sw.js').catch(()=>{});
 </script></body></html>`;
 
