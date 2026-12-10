@@ -31,7 +31,7 @@ After code changes, push them to GitHub and run `npm run deploy` again to publis
 ## What's implemented
 
 - Create a two-player match and join with a five-character code; guest names require no account.
-- Select one of the city teams and two of three example power cards.
+- Select a city team and privately choose two of its three power cards before the coin toss.
 - Secret 20-second play selection, with automatic picks if the timer expires.
 - The supplied 4×4 defense/offense matchup table and the exact six-sided blue, red, yellow, and passing die faces.
 - Shared server-generated dice results, so both players see the same roll and outcome.
@@ -42,4 +42,4 @@ The UI uses original 8-bit-inspired styling and city names. It does not use NFL 
 
 ## Current limits
 
-The three example power cards (Run Stuffed, QB Sack, and Big Catch) are available to every team. Team-specific power sets, overtime, a friends list, and push notifications are not included yet.
+Overtime, a friends list, and push notifications are not included yet.

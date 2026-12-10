@@ -1,12 +1,8 @@
 import {PLAY_ART_SCRIPT} from './play-art.js';
 
+import {TEAM_PROFILES,POWERS} from './team-powers.js';
 const TEAMS = ['New York','Miami','Washington','Los Angeles','Dallas','Minnesota','Indianapolis','Cleveland','Chicago','San Francisco','Denver','Seattle'];
 const PLAYS = ['Run Left','Run Right','Short Pass','Long Pass'];
-const POWERS = [
-  {id:'stuffed',name:'RUN STUFFED',line:'Stop a run cold',detail:'If the opponent runs, force no gain.'},
-  {id:'sack',name:'QB SACK!',line:'Bring the heat',detail:'After a completed pass longer than 15 yards, roll blue for yards lost from the original line of scrimmage.'},
-  {id:'catch',name:'BIG CATCH!',line:'Take it to the house',detail:'After a completed pass, roll blue for extra yards.'}
-];
 // Rows are Defense; columns are Offense, matching the physical card alignment.
 const MATRIX = [
   ['-5','5','red','yellow'],
@@ -14,6 +10,7 @@ const MATRIX = [
   ['5','blue','x','yellow+white'],
   ['5','blue','red+white','x']
 ];
+const DIE_TYPES={yac:'red',breakBlue:'blue',slipBlue:'blue',extraRed:'red',returnYellow:'yellow',fumbleWhite:'white',blockWhite:'white'};
 const DICE = {blue:[0,3,5,5,10,10],red:[0,5,5,10,15,15],yellow:[0,20,20,25,30,30],white:['catch','catch','turn over','turn over','incomplete','incomplete']};
 const MEMORY = new Map();
 const json = (data,status=200)=>new Response(JSON.stringify(data),{status,headers:{'content-type':'application/json; charset=utf-8','cache-control':'no-store','access-control-allow-origin':'*'}});
@@ -57,15 +54,14 @@ function fieldPosition(spot){
   return spot<50?`Own ${spot}`:`Opponent ${100-spot}`;
 }
 function rollerFor(s,die){
-  // All other table losses are fixed yardage and never request a die.
-  return die!=='white'&&s.selectedPower==='sack'?1-s.offense:s.offense;
+  return ['fumbleWhite','blockWhite','returnYellow'].includes(die)||(die==='blue'&&s.selectedPower==='sack')?1-s.offense:s.offense;
 }
 function visibleState(s,player){
   const {pendingResolution,...state}=s;
   const playAnimation=s.playAnimation?{...s.playAnimation,elapsed:Math.max(0,Date.now()-s.playAnimation.startedAt)}:null;
-  const offer=s.phase==='power'?powerOffer(s):null;
+  const offeredPowers=s.phase==='power'&&[0,1].includes(player)?powerOffers(s,player):[];
   const diceRollers=s.phase==='rolling'?Object.fromEntries(s.pendingDice.map(die=>[die,rollerFor(s,die)])):{};
-  return {...state,playAnimation,diceRollers,fieldPosition:fieldPosition(s.spot),matchup:s.phase==='playing'||s.phase==='lobby'?null:s.matchup??playMatchup(s),offeredPower:offer?.player===player?offer.id:null,viewer:player,picks:s.phase==='playing'?{[player]:s.picks?.[player]}:s.picks,players:s.players.map((p,i)=>({...p,powers:s.phase==='lobby'||i===player?p.powers:[],used:p.used||[]}))};
+  return {...state,playAnimation,diceRollers,fieldPosition:fieldPosition(s.spot),matchup:s.phase==='playing'||s.phase==='lobby'?null:s.matchup??playMatchup(s),offeredPowers,viewer:player,picks:s.phase==='playing'?{[player]:s.picks?.[player]}:s.picks,players:s.players.map((p,i)=>({...p,powers:i===player?p.powers:[],used:p.used||[]}))};
 }
 function pushLog(s,message){s.log.unshift({message,at:Date.now()});s.log=s.log.slice(0,14);}
 function moveSpot(s,yards){
@@ -99,21 +95,31 @@ function nextPossession(s,{nextSpot=25,onDowns=false,receiving=false}={}){
 }
 const POWER_WINDOW_MS = 8000;
 const PICK_WINDOW_MS = 20000;
-function powerOffer(s){
-  if(s.selectedPower)return null;
-  const defender=s.players[1-s.offense];
-  if(s.completedPass?.yards>15&&!s.sackDeclined&&defender.powers.includes('sack')&&!defender.used?.includes('sack')){
-    return {id:'sack',player:1-s.offense};
+function powerOffers(s,player){
+  if(s.powerDeclined?.includes(player))return [];
+  const offense=player===s.offense,stage=s.powerStage??'before';
+  if(s.selectedPower&&stage!=='star')return [];
+  let eligible=[];
+  if(stage==='star'&&offense)eligible=['star'];
+  if(stage==='catch'&&offense)eligible=['catch'];
+  if(stage==='kick'&&offense)eligible=['clutch'];
+  if(stage==='return'&&!offense)eligible=['return'];
+  if(stage==='before'){
+    if(s.specialType==='fieldGoal')eligible=offense?['steel']:[];
+    else if(s.specialType==='punt')eligible=offense?['punt']:['block'];
+    else if(s.offensePlay?.startsWith('Run'))eligible=offense?['break',...(s.matchup?.cell==='-5'?['slip']:[])]:['stuffed','punch'];
+    else if(s.offensePlay?.includes('Pass'))eligible=offense?['scramble']:['coverage','sack','tipped'];
   }
-  const player=s.completedPass?s.offense:1-s.offense;
-  const id=s.completedPass?'catch':s.offensePlay?.startsWith('Run')?'stuffed':null;
   const {powers,used}=s.players[player];
-  return powers.includes(id)&&!used?.includes(id)?{id,player}:null;
+  return eligible.filter(id=>powers.includes(id)&&!used?.includes(id));
 }
-function openPowerWindow(s){
-  if(!powerOffer(s))return false;
+function openPowerWindow(s,stage){
+  s.powerStage=stage;
+  s.powerDeclined=[];
+  if(!s.players.some((_,player)=>powerOffers(s,player).length))return false;
   s.phase='power';
   s.powerStartedAt=Date.now();
+  s.powerWindowId=s.version+1;
   return true;
 }
 function revealPlays(s,message){
@@ -121,21 +127,62 @@ function revealPlays(s,message){
   s.defensePlay=s.picks[1-s.offense];
   s.matchup=playMatchup(s);
   pushLog(s,message??`PLAY REVEALED · ${s.offensePlay} vs ${s.defensePlay}`);
-  if(!openPowerWindow(s))resolveTable(s);
+  if(!openPowerWindow(s,'before'))resolveTable(s);
 }
 function completePass(s,yards,note=''){
   s.completedPass={yards,note};
-  if(!openPowerWindow(s))animateYards(s,yards,note);
+  if(!openPowerWindow(s,'catch'))animateYards(s,yards,note);
 }
 function declinePower(s){
-  const offer=powerOffer(s);
   s.powerStartedAt=null;
-  if(offer?.id==='sack'){
-    s.sackDeclined=true;
-    if(openPowerWindow(s))return;
+  switch(s.powerStage){
+    case 'catch': animateYards(s,s.completedPass.yards,s.completedPass.note);return;
+    case 'star': finishPassRoll(s);return;
+    case 'kick': animatePlay(s,{kind:'fieldGoal',yards:distanceTotal(s.rolls)});return;
+    case 'return': animatePlay(s,{kind:'punt',yards:distanceTotal(s.rolls)});return;
+    default: if(s.specialType)startKickRoll(s);else if(s.completedPass)animateYards(s,s.completedPass.yards,s.completedPass.note);else resolveTable(s);
   }
-  if(s.completedPass)animateYards(s,s.completedPass.yards,s.completedPass.note);
-  else resolveTable(s);
+}
+function startRoll(s,dice,rolls={}){
+  s.pendingDice=dice;
+  s.rolls=rolls;
+  s.phase='rolling';
+}
+function startKickRoll(s){
+  const dice=['blue','red','yellow'];
+  if(s.selectedPower==='steel')dice.push('extraRed');
+  startRoll(s,dice);
+}
+function usePower(s,id,die){
+  s.powerStartedAt=null;
+  if(id==='star'){
+    s.reactedWithStar=true;
+    s.rolls.white='catch';
+    s.diceReveal.originalWhite=s.diceReveal.rolls.white;
+    s.diceReveal.rolls={...s.rolls};
+    finishPassRoll(s);
+    return;
+  }
+  s.selectedPower=id;
+  switch(id){
+    case 'stuffed': animatePlay(s,{kind:'stuffed',yards:0,note:'Defense shuts it down at the line.'});return;
+    case 'coverage': animatePlay(s,{kind:'incomplete',yards:0});return;
+    case 'sack': animateYards(s,-3,'QB Sack');return;
+    case 'scramble': animateYards(s,5,'QB Scramble');return;
+    case 'catch': startRoll(s,['yac'],{...s.rolls});return;
+    case 'slip': startRoll(s,['slipBlue']);return;
+    case 'clutch': {
+      const rolls={...s.rolls};
+      delete rolls[die];
+      startRoll(s,[die],rolls);
+      return;
+    }
+    case 'return': startRoll(s,['returnYellow'],{...s.rolls});return;
+    case 'punt':
+    case 'steel': startKickRoll(s);return;
+    case 'block': startRoll(s,['blockWhite']);return;
+    default: resolveTable(s);
+  }
 }
 function consumePower(s,player,id){
   const team=s.players[player];
@@ -147,10 +194,20 @@ function consumePower(s,player,id){
 function resolveTable(s){
   const {cell}=s.matchup??playMatchup(s);
   if(cell==='choice'){s.phase='choice';s.pendingDice=['yellow'];return;}
+  if(s.selectedPower==='tipped'){
+    if(cell==='x')startRoll(s,['white']);
+    else startRoll(s,[...new Set([...cell.split('+'),'white'])]);
+    return;
+  }
   if(cell==='x'){animatePlay(s,{kind:'incomplete',yards:0});return;}
-  if(cell==='5'||cell==='-5'){animateYards(s,Number(cell));return;}
-  if(cell==='red'||cell==='blue'||cell==='yellow'){s.pendingDice=[cell];s.rolls={};s.phase='rolling';return;}
-  s.pendingDice=cell.split('+');s.rolls={};s.phase='rolling';
+  const fixed=cell==='5'||cell==='-5';
+  if(s.selectedPower==='break'||s.selectedPower==='punch'){
+    s.fixedRunYards=fixed?Number(cell):0;
+    startRoll(s,[...(fixed?[]:cell.split('+')),s.selectedPower==='break'?'breakBlue':'fumbleWhite']);
+    return;
+  }
+  if(fixed){animateYards(s,Number(cell));return;}
+  startRoll(s,cell.split('+'));
 }
 const PLAY_ANIMATION_MS = 1400;
 function animateYards(s,yards,note=''){
@@ -171,12 +228,18 @@ function animatePlay(s,resolution){
 }
 function finishAnimation(s){
   const {kind,yards,note,power}=s.pendingResolution;
-  if(power==='sack'&&!(s.completedPass?.yards>15)){resumeUnsackedPass(s);return;}
+  const appliedPower=s.selectedPower??power;
+  if(appliedPower){
+    const defense=['stuffed','sack','coverage','punch','tipped','return','block'].includes(appliedPower);
+    consumePower(s,defense?1-s.offense:s.offense,appliedPower);
+  }
+  if(s.reactedWithStar)consumePower(s,s.offense,'star');
   if(kind==='punt'||kind==='fieldGoal'){settleSpecial(s,kind,yards);return;}
-  if(kind==='interception'){
-    const catchSpot=Math.min(100,s.spot+yards);
-    const note=`Defense intercepts the pass at ${s.players[s.offense].team}’s ${fieldPosition(catchSpot).toLowerCase()}.`;
-    pushLog(s,`INTERCEPTION · ${note}`);
+  if(kind==='fumble'||kind==='interception'){
+    const catchSpot=Math.max(0,Math.min(100,s.spot+yards));
+    const action=kind==='fumble'?'Defense recovers the fumble':'Defense intercepts the pass';
+    const note=`${action} at ${s.players[s.offense].team}’s ${fieldPosition(catchSpot).toLowerCase()}.`;
+    pushLog(s,note);
     finishPossessionWithResult(s,{headline:'TURNOVER!',yards,note},{nextSpot:100-catchSpot,receiving:true});
     return;
   }
@@ -185,7 +248,6 @@ function finishAnimation(s){
     s.result={headline:headline==='TURNOVER ON DOWNS'?headline:'INCOMPLETE!',yards:0,
       note:headline==='TURNOVER ON DOWNS'?'Fourth down. Possession changes.':'No catch. Ball stays put; next down.'};
   }else{
-    if(power)consumePower(s,power==='catch'?s.offense:1-s.offense,power);
     const headline=moveSpot(s,yards);
     s.result={headline:kind==='stuffed'?'RUN STUFFED!':headline,yards,note,spot:s.spot,down:s.down};
   }
@@ -194,7 +256,10 @@ function finishAnimation(s){
 function finishPlay(s){
   s.playAnimation=null;
   s.pendingResolution=null;
-  s.sackDeclined=false;
+  s.powerStage=null;
+  s.powerDeclined=[];
+  s.fixedRunYards=0;
+  s.reactedWithStar=false;
   if(s.phase!=='over'){
     s.phase='result';
     s.resultId=s.version+1;
@@ -208,8 +273,7 @@ function distanceTotal(rolls){
 }
 function revealDiceIfReady(s){
   if(!s.pendingDice.every(die=>s.rolls[die]!==undefined))return;
-  // A Big Catch bonus is part of the same play. Keep the original passing roll in its recap.
-  const rolls=s.pendingDice.includes('yac')?{...s.diceReveal?.rolls,...s.rolls}:{...s.rolls};
+  const rolls={...s.rolls};
   s.diceReveal={rolls,total:distanceTotal(rolls),until:Date.now()+DICE_REVEAL_MS};
   s.phase='diceReveal';
 }
@@ -232,51 +296,62 @@ function settleSpecial(s,kind,yards){
     return;
   }
   if(kind==='punt'){
-    const landing=s.spot+yards,touchback=landing>=100;
-    const quarter=s.quarter;
+    const blocked=s.rolls.blockWhite==='turn over',specialist=s.selectedPower==='punt';
+    const landing=s.spot+yards,touchback=!specialist&&landing>=100;
+    const returnYards=s.rolls.returnYellow??0,returnSpot=100-landing+returnYards;
+    const returnedForTouchdown=returnYards>0&&returnSpot>=100;
+    const quarter=s.quarter,possession=s.possession;
+    if(returnedForTouchdown)s.score[1-s.offense]+=7;
     pushLog(s,`PUNT · ${yards} yards`);
-    nextPossession(s,{nextSpot:touchback?25:100-landing,receiving:true});
-    const distance=touchback?`${yards}-yard punt reaches the goal line.`:`${yards}-yard punt lands at ${fieldPosition(landing)}.`;
+    nextPossession(s,{nextSpot:specialist?5:touchback?25:returnSpot,receiving:true});
+    if(returnedForTouchdown&&possession===0)nextPossession(s);
+    const distance=blocked?'The punt was blocked at the line of scrimmage.':specialist?'Punt Specialist pins the receiving team at its own 5.':
+      touchback?`${yards}-yard punt reaches the goal line.`:`${yards}-yard punt lands at ${fieldPosition(landing)}.`;
+    const returned=returnYards>0?` ${returnYards}-yard return${returnedForTouchdown?' for a touchdown':''}.`:'';
     const receiver=s.players[s.offense];
     s.result={
-      headline:touchback?'TOUCHBACK!':'PUNT AWAY',yards,
-      note:s.phase==='over'?distance:`${distance} ${receiver.team||receiver.name} starts ${quarter===2&&s.quarter===3?'the second half ':''}at ${fieldPosition(s.spot)}.`
+      headline:returnedForTouchdown?'RETURN TOUCHDOWN!':blocked?'PUNT BLOCKED!':touchback?'TOUCHBACK!':'PUNT AWAY',yards,
+      note:s.phase==='over'?distance+returned:`${distance}${returned} ${receiver.team||receiver.name} starts ${quarter===2&&s.quarter===3?'the second half ':''}at ${fieldPosition(s.spot)}.`
     };
     finishPlay(s);
     return;
   }
 }
-function resumeUnsackedPass(s){
-  // A saved match may already be resolving a sack selected before its pass roll.
-  s.selectedPower=null;
-  s.diceReveal=null;
-  s.playAnimation=null;
-  s.pendingResolution=null;
-  resolveTable(s);
+function finishPassRoll(s){
+  const {white}=s.rolls;
+  const yards=distanceTotal(s.rolls);
+  const cell=(s.matchup??playMatchup(s)).cell;
+  if(white==='turn over')animatePlay(s,{kind:'interception',yards});
+  else if(white==='incomplete'||(cell==='x'&&!s.reactedWithStar))animatePlay(s,{kind:'incomplete',yards:0});
+  else if(s.reactedWithStar||s.selectedPower)animateYards(s,yards);
+  else completePass(s,yards);
 }
 function settleDice(s){
-  const vals=s.rolls,white=vals.white,yards=distanceTotal(vals);
-  if(s.specialType){animatePlay(s,{kind:s.specialType,yards});return;}
-  if(s.selectedPower==='catch'&&vals.yac===undefined){
-    // Older matches could select BIG CATCH before the passing roll.
-    if(white==='catch'){s.pendingDice=['yac'];s.phase='rolling';return;}
-    const team=s.players[s.offense];
-    team.used=(team.used||[]).filter(id=>id!=='catch');
-    s.selectedPower=null;
-  }
-  if(white==='turn over'){animatePlay(s,{kind:'interception',yards:yards-(vals.yac??0)});return;}
-  if(white==='incomplete'){animatePlay(s,{kind:'incomplete',yards:0});return;}
-  if(s.selectedPower==='sack'){
-    if(!(s.completedPass?.yards>15)){resumeUnsackedPass(s);return;}
-    animateYards(s,vals.blue===0?0:-vals.blue,'QB SACK!');
+  const vals=s.rolls,yards=distanceTotal(vals);
+  if(s.specialType==='fieldGoal'){
+    if(!openPowerWindow(s,'kick'))animatePlay(s,{kind:'fieldGoal',yards});
     return;
   }
+  if(s.specialType==='punt'){
+    if(vals.blockWhite==='turn over'){animatePlay(s,{kind:'punt',yards:0});return;}
+    if(s.pendingDice[0]==='blockWhite'){startRoll(s,['blue','red','yellow'],{...vals});return;}
+    const puntYards=yards-(vals.returnYellow??0);
+    if(s.spot+puntYards>=100||!openPowerWindow(s,'return'))animatePlay(s,{kind:'punt',yards:puntYards});
+    return;
+  }
+  if(s.selectedPower==='sack'){animateYards(s,-3,'QB Sack');return;}
   if(s.selectedPower==='catch'&&vals.yac!==undefined){
-    animateYards(s,(s.completedPass?.yards??0)+yards,`BIG CATCH! +${vals.yac} yards after catch`);
+    const total=s.pendingDice.length===1&&Object.keys(vals).length===1?(s.completedPass?.yards??0)+yards:yards;
+    animateYards(s,total,`Yards After Catch · +${vals.yac} yards`);
     return;
   }
-  if(s.offensePlay.includes('Pass')&&!s.selectedPower)completePass(s,yards);
-  else animateYards(s,yards);
+  if(s.offensePlay?.includes('Pass')){
+    if((vals.white!=='incomplete'&&vals.white!=='turn over')||!openPowerWindow(s,'star'))finishPassRoll(s);
+    return;
+  }
+  const runYards=yards+(s.fixedRunYards??0);
+  if(vals.fumbleWhite==='turn over')animatePlay(s,{kind:'fumble',yards:runYards});
+  else animateYards(s,runYards);
 }
 async function mutate(env,code,fn){
   for(let i=0;i<4;i++){
@@ -369,8 +444,10 @@ async function api(req,env,url){
       if(s.phase!=='lobby')return {error:'The game has already started.'};
       if(!s.players[1].name)return {error:'Wait for the other player to join.'};
       if(s.players[player].ready)return {unchanged:true};
-      const team=TEAMS.includes(body.team)?body.team:null,powers=Array.isArray(body.powers)?body.powers.filter(x=>POWERS.some(p=>p.id===x)).slice(0,2):[];
-      if(!team||powers.length!==2)return {error:'Choose a team and exactly two power cards.'};
+      const team=TEAMS.includes(body.team)?body.team:null,powers=Array.isArray(body.powers)?body.powers:[];
+      if(!team||powers.length!==2||new Set(powers).size!==2||!powers.every(id=>TEAM_PROFILES[team].slice(1).includes(id))){
+        return {error:'Choose exactly two different power cards from your team.'};
+      }
       if(s.players[1-player].team===team)return {error:'Each player needs a different team.'};
       s.players[player].team=team;s.players[player].powers=powers;s.players[player].ready=true;
       if(s.players.every(p=>p.ready)){
@@ -414,44 +491,42 @@ async function api(req,env,url){
     }
     if(url.pathname==='/api/power'){
       if(s.phase!=='power')return {error:'No power-up window is open.'};
+      if(body.powerWindowId!==undefined&&body.powerWindowId!==s.powerWindowId)return {error:'That power-up window has closed.'};
       if(body.powerStartedAt!==undefined&&body.powerStartedAt!==s.powerStartedAt)return {error:'That power-up window has closed.'};
       if(Date.now()-s.powerStartedAt>=POWER_WINDOW_MS){declinePower(s);return;}
-      const offer=powerOffer(s);
-      if(!offer||offer.player!==player)return {error:'No power card is available for you on this play.'};
-      const id=body.id;
-      if(!id){declinePower(s);return;}
-      if(id!==offer.id)return {error:'That power card is unavailable.'};
-
-      s.selectedPower=id;
-      s.powerStartedAt=null;
-      if(id==='stuffed'){
-        animatePlay(s,{kind:'stuffed',yards:0,note:'Defense shuts it down at the line.',power:id});
-      }else{
-        s.pendingDice=[id==='sack'?'blue':'yac'];
-        s.rolls={};
-        s.phase='rolling';
+      const offers=powerOffers(s,player),id=body.id;
+      if(!offers.length)return {error:'No power card is available for you on this play.'};
+      if(!id){
+        s.powerDeclined=[...(s.powerDeclined||[]),player];
+        if(!s.players.some((_,i)=>powerOffers(s,i).length))declinePower(s);
+        return;
       }
+      if(!offers.includes(id))return {error:'That power card is unavailable.'};
+      if(id==='clutch'&&!['blue','red','yellow'].includes(body.die))return {error:'Choose a distance die to reroll.'};
+      usePower(s,id,body.die);
       return;
     }
     if(url.pathname==='/api/choose'){
       if(s.phase!=='choice'||player!==s.offense)return {error:'Only offense can make this choice.'};
       if(!['15','yellow'].includes(body.choice))return {error:'Choose 15 or yellow.'};
       s.matchup={...(s.matchup??playMatchup(s)),choice:body.choice};
-      if(body.choice==='15')completePass(s,15,'Safe play: guaranteed 15 yards.');
-      else {s.pendingDice=['yellow'];s.rolls={};s.phase='rolling';}
+      if(body.choice==='15'){
+        if(s.selectedPower==='tipped')startRoll(s,['white'],{guaranteed:15});
+        else completePass(s,15,'Safe play: guaranteed 15 yards.');
+      }else startRoll(s,s.selectedPower==='tipped'?['yellow','white']:['yellow']);
       return;
     }
     if(url.pathname==='/api/roll'){
       if(s.phase!=='rolling'||!s.pendingDice.includes(body.die)||s.rolls[body.die]!==undefined)return {error:'That die cannot be rolled right now.'};
       if(player!==rollerFor(s,body.die))return {error:'Your opponent rolls this die.',status:403};
-      const faces=DICE[body.die==='yac'?'blue':body.die];if(!faces)return {error:'Unknown die.'};s.rolls[body.die]=faces[Math.floor(Math.random()*faces.length)];pushLog(s,`${body.die.toUpperCase()} DICE · ${s.rolls[body.die]}`);revealDiceIfReady(s);return;
+      const faces=DICE[DIE_TYPES[body.die]??body.die];if(!faces)return {error:'Unknown die.'};s.rolls[body.die]=faces[Math.floor(Math.random()*faces.length)];pushLog(s,`${body.die.toUpperCase()} DICE · ${s.rolls[body.die]}`);revealDiceIfReady(s);return;
     }
     if(url.pathname==='/api/special'){
       if(s.phase!=='playing'||player!==s.offense)return {error:'Only offense can call special teams.'};
       if(body.pickStartedAt!==undefined&&body.pickStartedAt!==s.pickStartedAt)return {error:'That play selection window has closed.'};
       if(!['fieldGoal','punt'].includes(body.action))return {error:'Unknown special teams call.'};
       s.matchup=null;
-      s.specialType=body.action;s.pendingDice=['blue','red','yellow'];s.rolls={};s.phase='rolling';pushLog(s,body.action==='punt'?'PUNT CALLED':'FIELD GOAL ATTEMPT');return;
+      s.specialType=body.action;if(!openPowerWindow(s,'before'))startKickRoll(s);pushLog(s,body.action==='punt'?'PUNT CALLED':'FIELD GOAL ATTEMPT');return;
     }
     if(url.pathname==='/api/next'){
       const resultId=s.resultId??s.version;
@@ -522,11 +597,8 @@ button.play-card[aria-pressed="true"]{outline:2px solid var(--lime);outline-offs
   .resolution-marker,.resolution-flight .resolution-sprite,.resolution-moving .pixel-legs,.result,.die.canroll{animation:none}
   .ball{transition:none}
 }
-dialog.power-dialog{width:min(420px,calc(100% - 32px));max-height:calc(100dvh - 32px);margin:auto;color:var(--white)}
-dialog.power-dialog::backdrop{background:#020811b8}
-.power-dialog .power{min-height:52px}
-.power-count{display:inline-block;margin-left:6px;padding:2px 5px;background:var(--lime);color:var(--bg)}
 </style></head><body><main id="app"></main><script>
+const TEAM_PROFILES=${JSON.stringify(TEAM_PROFILES)},DIE_TYPES=${JSON.stringify(DIE_TYPES)};
 const POWERS=${JSON.stringify(POWERS)},TEAMS=${JSON.stringify(TEAMS)},PLAYS=${JSON.stringify(PLAYS)},MATRIX=${JSON.stringify(MATRIX)};
 ${PLAY_ART_SCRIPT}
 let room=null,player=0,busy=false,polling=false,pollFailures=0,toastTimer=null,forfeiting=false,playDraft=null,transitioning=false;
@@ -542,7 +614,7 @@ document.querySelector('#join').onclick=async()=>{try{const r=await fetch('/api/
 }
 function save(){localStorage.setItem('cyberbowl-room',JSON.stringify({code:room.code,player}))}
 function inviteBox(){return \`<div class="eyebrow">GAME \${h(room.code)}</div><div class="codebox"><div><div class="hint">INVITE CODE</div><div class="code">\${h(room.code)}</div></div><button class="btn ghost" id="share" style="width:auto;min-height:40px;padding:9px 12px;font-size:14px">Share</button></div>\`}
-function selectedSetup(){const me=room.players[player];return \`<section class="panel">\${inviteBox()}<h2>Choose your team</h2><p class="hint">City teams only. Your opponent will choose a different team.</p><div class="team-grid">\${TEAMS.map(t=>\`<button class="team \${me.team===t?'selected':''}" data-team="\${h(t)}">\${h(t)}</button>\`).join('')}</div><div class="divider"></div><h2>Pick two power cards</h2><p class="hint">Choose 2 of 3. A card is used once per half.</p><div class="powers">\${POWERS.map(p=>\`<button class="power \${me.powers.includes(p.id)?'selected':''}" data-power="\${p.id}"><b>\${p.name}</b><small>\${p.detail}</small></button>\`).join('')}</div><button class="btn" id="ready" \${me.ready?'disabled':''}>\${me.ready?'You are ready ✓':'Lock in team & powers'}</button><div class="divider"></div>\${room.players.map((p,i)=>\`<div class="versus"><span>\${h(p.name||'Waiting for opponent')}</span><span class="vs">\${p.ready?\`READY · \${h(p.team)}\`:'CHOOSING…'}</span></div>\`).join('')}<p class="hint">\${room.players[1].name?'Both players lock in to continue.':'Share the code so your opponent can join.'}</p><button class="btn ghost" id="leave">Leave match</button></section>\`}
+function selectedSetup(){const me=room.players[player],profile=TEAM_PROFILES[me.team];return \`<section class="panel">\${inviteBox()}<h2>Choose your team</h2><p class="hint">City teams only. Your opponent will choose a different team.</p><div class="team-grid">\${TEAMS.map(t=>\`<button class="team \${me.team===t?'selected':''}" data-team="\${h(t)}">\${h(t)}</button>\`).join('')}</div><div class="divider"></div>\${profile?\`<h2>\${h(me.team)}</h2><p class="hint">\${h(profile[0])}</p>\`:''}<h2>Pick two power cards</h2><p class="hint">\${profile?'Choose 2 of 3. A card is used once per half.':'Choose a city to see its power cards.'}</p><div class="powers">\${POWERS.filter(p=>profile?.slice(1).includes(p.id)).map(p=>\`<button class="power \${me.powers.includes(p.id)?'selected':''}" data-power="\${p.id}"><b>\${p.name}</b><small>\${p.detail}</small></button>\`).join('')}</div><button class="btn" id="ready" \${me.ready?'disabled':''}>\${me.ready?'You are ready ✓':'Lock in team & powers'}</button><div class="divider"></div>\${room.players.map((p,i)=>\`<div class="versus"><span>\${h(p.name||'Waiting for opponent')}</span><span class="vs">\${p.ready?\`READY · \${h(p.team)}\`:'CHOOSING…'}</span></div>\`).join('')}<p class="hint">\${room.players[1].name?'Both players lock in to continue.':'Share the code so your opponent can join.'}</p><button class="btn ghost" id="leave">Leave match</button></section>\`}
 function setupTossSummary(){
   const toss=room.coinToss;
   if(!toss?.choice)return '';
@@ -553,7 +625,7 @@ function setupTossSummary(){
     h(room.players[first].name)+' opens Q1 and Q2. '+h(room.players[1-first].name)+' opens Q3 and Q4.</p></section>';
 }
 function setup(){const joined=Boolean(room.players[1].name);app.innerHTML=shell(joined?\`<section class="hero" style="margin-top:23px"><div class="eyebrow">HEAD-TO-HEAD · INVITE ONLY</div><h1>Pick your<br><span>side.</span></h1><p>Choose your city and two power cards before kickoff.</p></section>\${setupTossSummary()}\${selectedSetup()}\`:'<section class="panel"><h2>Invite the away player</h2>'+inviteBox()+
-    '<p class="hint">You’ll choose teams after they join.</p><button class="btn ghost" id="leave">Leave match</button></section>');document.querySelector('#share').onclick=async()=>{const url=location.href;try{if(navigator.share)await navigator.share({title:'Join my CyberBowl',text:\`Join my game with code \${room.code}\`,url});else{await navigator.clipboard.writeText(\`Join my CyberBowl: \${room.code} · \${url}\`);toast('Invite copied to clipboard')}}catch{}};document.querySelector('#leave').onclick=()=>exitMatch();if(!joined)return;document.querySelectorAll('[data-team]').forEach(b=>b.onclick=()=>{room.players[player].team=b.dataset.team;render()});document.querySelectorAll('[data-power]').forEach(b=>b.onclick=()=>{let a=room.players[player].powers||[],id=b.dataset.power;if(a.includes(id))a=a.filter(x=>x!==id);else if(a.length<2)a=[...a,id];else toast('Choose exactly two cards');room.players[player].powers=a;render()});document.querySelector('#ready').onclick=async()=>{try{if(!room.players[player].team||room.players[player].powers.length!==2)return toast('Choose a team and two power cards first');await api('setup',{team:room.players[player].team,powers:room.players[player].powers})}catch(e){toast(e.message)}}}
+    '<p class="hint">You’ll choose teams after they join.</p><button class="btn ghost" id="leave">Leave match</button></section>');document.querySelector('#share').onclick=async()=>{const url=location.href;try{if(navigator.share)await navigator.share({title:'Join my CyberBowl',text:\`Join my game with code \${room.code}\`,url});else{await navigator.clipboard.writeText(\`Join my CyberBowl: \${room.code} · \${url}\`);toast('Invite copied to clipboard')}}catch{}};document.querySelector('#leave').onclick=()=>exitMatch();if(!joined)return;document.querySelectorAll('[data-team]').forEach(b=>b.onclick=()=>{if(room.players[player].ready)return;if(room.players[player].team!==b.dataset.team)room.players[player].powers=[];room.players[player].team=b.dataset.team;render()});document.querySelectorAll('[data-power]').forEach(b=>b.onclick=()=>{if(room.players[player].ready)return;let a=room.players[player].powers||[],id=b.dataset.power;if(a.includes(id))a=a.filter(x=>x!==id);else if(a.length<2)a=[...a,id];else toast('Choose exactly two cards');room.players[player].powers=a;render()});document.querySelector('#ready').onclick=async()=>{try{if(!room.players[player].team||room.players[player].powers.length!==2)return toast('Choose a team and two power cards first');await api('setup',{team:room.players[player].team,powers:room.players[player].powers})}catch(e){toast(e.message)}}}
 function scoreboard(){const a=room.players[0],b=room.players[1],off=room.players[room.offense],movingRight=room.offense===0,pct=Math.max(0,Math.min(100,movingRight?room.spot:100-room.spot));return \`<section class="scoreboard"><div class="scoretop"><span>QUARTER \${room.quarter}</span><span>POSSESSION \${room.possession+1} / 2</span></div><div class="scores"><div class="club \${room.offense===0?'off':''}">\${h(a.team||a.name)}<strong>\${room.score[0]}</strong></div><div class="dash">:</div><div class="club \${room.offense===1?'off':''}">\${h(b.team||b.name)}<strong>\${room.score[1]}</strong></div></div><div class="fieldbar"><div class="ball" style="left:\${pct}%"></div></div><div class="endlabels"><span>\${movingRight?'OWN GOAL':'GOAL LINE'}</span><span>50 YD</span><span>\${movingRight?'GOAL LINE':'OWN GOAL'}</span></div><div class="game-meta"><div class="metric"><small>DOWN</small><b>\${['','1ST','2ND','3RD','4TH'][room.down]||'1ST'}</b></div><div class="metric"><small>TO GO</small><b>\${Math.max(0,room.firstDown-room.spot)} YDS</b></div><div class="metric metric-spot"><small>AT THE</small><b>\${h(room.fieldPosition)}</b></div></div><div class="versus"><span>\${h(off.team)} has the ball</span><span class="vs">\${h(room.players[1-room.offense].team)} ON D</span></div></section>\`}
 function dieIcon(die){
   const name=die==='white'?'Passing':die[0].toUpperCase()+die.slice(1);
@@ -639,30 +711,34 @@ function selectPlay(){
     '</div><button type="button" class="btn" id="lock-play" disabled>Lock In Play</button>';
 }
 function powerPhase(){
-  const secs=Math.max(0,POWER_WINDOW_MS/1000-Math.floor((Date.now()-(room.powerStartedAt||Date.now()))/1000));
-  const card=POWERS.find(p=>p.id===room.offeredPower);
-  const completion=room.completedPass?'<p class="hint">Pass complete · '+room.completedPass.yards+' YDS</p>':'';
-  return '<div class="phase-title"><h2>Power play?</h2><span class="clock">0:' + String(secs).padStart(2,'0') + '</span></div>' + completion +
-    (card?'<div class="powers"><button class="power" data-use="' + card.id + '"><b>' + card.name + '</b><small>' + card.detail + '</small></button></div><button class="btn secondary" id="passpower">Decline power card</button>':
-      '<div class="wait">Waiting for the other team to decide…</div>');
+  const secs=Math.max(0,POWER_WINDOW_MS/1000-Math.floor((Date.now()-room.powerStartedAt)/1000));
+  const cards=POWERS.filter(card=>room.offeredPowers.includes(card.id));
+  const options=cards.map(card=>card.id==='clutch'
+    ? '<div class="power"><b>'+card.name+'</b><small>'+card.detail+'</small><div class="row">'+
+      ['blue','red','yellow'].map(die=>'<button class="btn secondary" data-use="clutch" data-reroll="'+die+'" '+(secs?'':'disabled')+'>'+die+'</button>').join('')+'</div></div>'
+    : '<button class="power" data-use="'+card.id+'" '+(secs?'':'disabled')+'><b>'+card.name+'</b><small>'+card.detail+'</small></button>').join('');
+  return '<div class="phase-title"><h2>Power play?</h2><span class="clock">0:'+String(secs).padStart(2,'0')+'</span></div>'+
+    (cards.length?'<div class="powers">'+options+'</div><button class="btn secondary" id="passpower" '+(secs?'':'disabled')+'>Decline power cards</button>':
+      '<div class="wait">Waiting for the power-up window to close…</div>');
 }
 function diceFaces(dice,rolls,rollers={}){
-  const labels={blue:'BLUE',red:'RED',yellow:'YELLOW',white:'PASSING',yac:'YAC'};
+  const labels={blue:'BLUE',red:'RED',yellow:'YELLOW',white:'PASSING',yac:'YAC',breakBlue:'BREAK TACKLE',slipBlue:'SLIP THE TACKLE',extraRed:'STEEL TOE',returnYellow:'PUNT RETURN',fumbleWhite:'FUMBLE',blockWhite:'PUNT BLOCK',guaranteed:'GUARANTEED'};
   const passing={catch:'Catch','turn over':'Turnover',incomplete:'Incomplete'};
   return '<div class="rolls">'+dice.map(die=>{
     const face=rolls[die];
-    const label=dieIcon(die==='yac'?'blue':die)+' '+labels[die]+' DIE';
+    const type=DIE_TYPES[die]??die;
+    const label=die==='guaranteed'?labels[die]:dieIcon(type)+' '+labels[die]+' DIE';
     if(face===undefined){
       if(rollers[die]===player)return '<button class="die canroll" data-die="'+die+'"><span class="face">TAP TO ROLL</span><small>'+label+'</small></button>';
       return '<button class="die" disabled><span class="face">WAITING</span><small>'+label+'</small></button>';
     }
-    const display=die==='white'?passing[face]:face+' YDS';
+    const display=type==='white'?passing[face]:face+' YDS';
     return '<div class="die rolled"><span class="face">'+h(display)+'</span><small>'+label+'</small></div>';
   }).join('')+'</div>';
 }
 function diceRecap(){
-  const {rolls,total}=room.diceReveal;
-  return '<div role="status"><h2>Dice results</h2>'+diceFaces(Object.keys(rolls),rolls)+
+  const {rolls,total,originalWhite}=room.diceReveal;
+  return '<div role="status"><h2>Dice results</h2>'+diceFaces(Object.keys(rolls),rolls)+(originalWhite?'<p class="hint">Star Receiver changed '+(originalWhite==='turn over'?'Turnover':'Incomplete')+' to Catch.</p>':'')+
     '<div class="matchup-outcome"><span>Distance total</span><strong class="outcome">'+total+' YDS</strong></div></div>';
 }
 function rolling(){
@@ -732,19 +808,16 @@ document.querySelectorAll('[data-special]').forEach(button=>button.onclick=()=>{
   if(activeSelection())return playTransition('special',{action:button.dataset.special,pickStartedAt:selectionStart});
 });
 updatePlayControls();
-const openPowers=document.querySelector('#open-powers');
-if(openPowers){
-  const dialog=document.querySelector('#power-dialog');
-  const start=room.powerStartedAt;
-  const currentOffer=()=>room?.phase==='power'&&room.code===selectionCode&&room.powerStartedAt===start&&Date.now()-start<POWER_WINDOW_MS;
-  openPowers.onclick=()=>{if(currentOffer()&&!dialog.open)dialog.showModal();};
-  const card=dialog.querySelector('[data-use]');
-  card.onclick=async()=>{
-    if(!currentOffer()||transitioning)return;
-    card.disabled=true;
-    try{await playTransition('power',{id:card.dataset.use,powerStartedAt:start});}
-    finally{card.disabled=false;}
+if(room.phase==='power'){
+  const powerWindowId=room.powerWindowId,powerStartedAt=room.powerStartedAt;
+  const submitPower=(id,die)=>{
+    if(room?.phase==='power'&&room.powerWindowId===powerWindowId&&Date.now()-powerStartedAt<POWER_WINDOW_MS){
+      return playTransition('power',{id,die,powerWindowId,powerStartedAt});
+    }
   };
+  document.querySelectorAll('[data-use]').forEach(button=>button.onclick=()=>submitPower(button.dataset.use,button.dataset.reroll));
+  const decline=document.querySelector('#passpower');
+  if(decline)decline.onclick=()=>submitPower(null);
 }
 document.querySelectorAll('[data-die]').forEach(b=>b.onclick=async()=>{try{await api('roll',{die:b.dataset.die})}catch(e){toast(e.message)}});document.querySelectorAll('[data-choice]').forEach(b=>b.onclick=async()=>{try{await api('choose',{choice:b.dataset.choice})}catch(e){toast(e.message)}});const nx=document.querySelector('#next');
 const resultId=room.resultId??room.version;
@@ -847,15 +920,12 @@ async function poll(){
 if(saved)resumeMatch(saved);else landing();
 setInterval(poll,900);setInterval(()=>{const c=document.querySelector('.clock');if(c&&room&&['playing','power'].includes(room.phase)){const total=room.phase==='playing'?PICK_WINDOW_MS/1000:POWER_WINDOW_MS/1000,start=room.phase==='playing'?room.pickStartedAt:room.powerStartedAt;let s=Math.max(0,total-Math.floor((Date.now()-(start||Date.now()))/1000));const timeText=\`0:\${String(s).padStart(2,'0')}\`;c.textContent=timeText;
   if(room.phase==='playing'&&s===0)updatePlayControls();
-  if(room.phase==='power'){
-    const dialog=document.querySelector('#power-dialog');
-    if(dialog)dialog.querySelector('.clock').textContent=timeText;
-    if(s===0){
-      if(dialog?.open)dialog.close();
-      const button=document.querySelector('#open-powers');
-      if(button)button.disabled=true;
-    }
-  }}},250);
+  if(room.phase==='power'&&s===0){
+    document.querySelectorAll('[data-use]').forEach(button=>button.disabled=true);
+    const decline=document.querySelector('#passpower');
+    if(decline)decline.disabled=true;
+  }
+}},250);
 if('serviceWorker'in navigator)navigator.serviceWorker.register('/sw.js').catch(()=>{});
 </script></body></html>`;
 
