@@ -149,6 +149,16 @@ function startRoll(s,dice,rolls={}){
   s.pendingDice=dice;
   s.rolls=rolls;
   s.phase='rolling';
+  if(s.powerPlay){
+    for(const die of dice){
+      if(isPowerDie(s,die))s.powerPlay.bonusDice[die]=rollerFor(s,die);
+    }
+  }
+}
+function isPowerDie(s,die){
+  return Boolean(DIE_TYPES[die])||
+    (s.selectedPower==='clutch'&&die===s.powerEvent.die)||
+    (s.selectedPower==='tipped'&&die==='white'&&!s.matchup?.cell.includes('white'));
 }
 function startKickRoll(s){
   const dice=['blue','red','yellow'];
@@ -221,7 +231,7 @@ function animatePlay(s,resolution){
   s.playAnimation={
     from:position(s.spot),to:position(endSpot),direction:s.offense===0?1:-1,
     flight:resolution.kind==='punt'||resolution.kind==='fieldGoal',
-    startedAt:Date.now(),duration:PLAY_ANIMATION_MS
+    startedAt:Math.max(Date.now(),s.powerEvent?.expiresAt??0),duration:PLAY_ANIMATION_MS
   };
   s.pendingResolution=resolution;
   s.phase='animating';
@@ -245,7 +255,7 @@ function powerImpact(id,rolls,die){
 function finishAnimation(s){
   const impact=powerImpact(s.selectedPower,s.rolls,s.powerEvent?.die);
   resolveAnimation(s);
-  if(impact&&s.result)s.result.powerImpact=impact;
+  if(s.result&&(impact||s.powerPlay))s.result.powerImpact=impact||s.powerPlay.effect;
 }
 function resolveAnimation(s){
   const {kind,yards,note,power}=s.pendingResolution;
@@ -528,15 +538,19 @@ async function api(req,env,url){
       const card=POWERS.find(power=>power.id===id);
       s.powerEvent={id:s.version+1,player,card:id,die:body.die,name:card.name,
         effect:id==='clutch'?`The offense rerolls the ${body.die} die before the kick is settled.`:card.detail,
-        expiresAt:Date.now()+4000};
+        expiresAt:Date.now()+5000};
+      s.powerPlay={card:id,effect:s.powerEvent.effect,spot:s.spot,special:s.specialType,
+        originalRolls:{...s.rolls},bonusDice:{},bonusRolls:{}};
       usePower(s,id,body.die);
       return;
     }
     if(url.pathname==='/api/choose'){
       if(s.phase!=='choice'||player!==s.offense)return {error:'Only offense can make this choice.'};
+      if(Date.now()<s.powerEvent?.expiresAt)return {error:'Wait for the power-up reveal to finish.'};
       if(!['15','yellow'].includes(body.choice))return {error:'Choose 15 or yellow.'};
       s.matchup={...(s.matchup??playMatchup(s)),choice:body.choice};
       if(body.choice==='15'){
+        if(s.powerPlay)s.powerPlay.originalRolls.guaranteed=15;
         if(s.selectedPower==='tipped')startRoll(s,['white'],{guaranteed:15});
         else completePass(s,15,'Safe play: guaranteed 15 yards.');
       }else startRoll(s,s.selectedPower==='tipped'?['yellow','white']:['yellow']);
@@ -544,8 +558,16 @@ async function api(req,env,url){
     }
     if(url.pathname==='/api/roll'){
       if(s.phase!=='rolling'||!s.pendingDice.includes(body.die)||s.rolls[body.die]!==undefined)return {error:'That die cannot be rolled right now.'};
+      if(Date.now()<s.powerEvent?.expiresAt)return {error:'Wait for the power-up reveal to finish.'};
       if(player!==rollerFor(s,body.die))return {error:'Your opponent rolls this die.',status:403};
-      const faces=DICE[DIE_TYPES[body.die]??body.die];if(!faces)return {error:'Unknown die.'};s.rolls[body.die]=faces[Math.floor(Math.random()*faces.length)];pushLog(s,`${body.die.toUpperCase()} DICE · ${s.rolls[body.die]}`);revealDiceIfReady(s);return;
+      const die=body.die,faces=DICE[DIE_TYPES[die]??die];if(!faces)return {error:'Unknown die.'};
+      const face=faces[Math.floor(Math.random()*faces.length)];
+      s.rolls[die]=face;
+      if(s.powerPlay){
+        const target=Object.hasOwn(s.powerPlay.bonusDice,die)?s.powerPlay.bonusRolls:s.powerPlay.originalRolls;
+        target[die]=face;
+      }
+      pushLog(s,`${die.toUpperCase()} DICE · ${face}`);revealDiceIfReady(s);return;
     }
     if(url.pathname==='/api/special'){
       if(s.phase!=='playing'||player!==s.offense)return {error:'Only offense can call special teams.'};
@@ -564,7 +586,7 @@ async function api(req,env,url){
       s.nextReady[player]=true;
       if(!s.nextReady.every(Boolean))return;
 
-      s.phase='playing';s.matchup=null;s.diceReveal=null;s.result=null;s.picks={};s.selectedPower=null;s.pickStartedAt=Date.now();
+      s.phase='playing';s.matchup=null;s.diceReveal=null;s.result=null;s.picks={};s.selectedPower=null;s.powerPlay=null;s.pickStartedAt=Date.now();
       return;
     }
     return {error:'Unknown action.',status:404};
@@ -640,10 +662,12 @@ button.play-card[aria-pressed="true"]{outline:2px solid var(--lime);outline-offs
 .power-chip.used{color:var(--muted)}
 .power-chip.used .power-icon{opacity:.5}
 .power-chip.used .power-chip-name{text-decoration:line-through}
-#power-notice{position:fixed;z-index:9;top:max(8px,env(safe-area-inset-top));left:50%;transform:translateX(-50%);width:min(420px,calc(100% - 32px));pointer-events:none}
-#power-notice .panel{margin:0;background:#0d1b2b;border-color:var(--lime);padding:10px 12px}
-#power-notice small{display:block;margin-top:4px}
-</style></head><body><main id="app"></main><div id="power-notice" role="status"></div><script>
+#power-notice:not(:empty){position:fixed;inset:0;z-index:12;display:grid;place-items:center;padding:20px;background:#020811eF}
+#power-notice .panel{max-width:440px;width:100%;margin:0;text-align:center;border:3px solid var(--lime);box-shadow:7px 7px #66813d}
+#power-notice h2{font-size:clamp(17px,4.2vw,25px);line-height:1.4;margin:12px 0}
+#power-notice .power-icon{margin:auto}
+.power-roll-box{border-color:var(--orange);background:#25232d}
+</style></head><body><main id="app"></main><div id="power-notice" tabindex="-1"></div><script>
 const POWER_ICONS=${JSON.stringify(POWER_ICONS)};
 const TEAM_PROFILES=${JSON.stringify(TEAM_PROFILES)},DIE_TYPES=${JSON.stringify(DIE_TYPES)};
 const POWERS=${JSON.stringify(POWERS)},TEAMS=${JSON.stringify(TEAMS)},PLAYS=${JSON.stringify(PLAYS)},MATRIX=${JSON.stringify(MATRIX)};
@@ -692,10 +716,22 @@ function syncPowerNotice(){
   powerNoticeKey=key;
   clearTimeout(powerNoticeTimer);
   const notice=document.querySelector('#power-notice');
-  if(!event){notice.innerHTML='';return;}
-  notice.innerHTML='<div class="panel"><strong class="power-title">'+powerIcon(event.card)+
-    h(room.players[event.player].name)+' played '+h(event.name)+'.</strong><small>'+h(event.effect)+'</small></div>';
-  powerNoticeTimer=setTimeout(()=>{notice.innerHTML='';},event.remainingMs);
+  const dismiss=()=>{
+    notice.innerHTML='';
+    notice.removeAttribute('role');
+    notice.removeAttribute('aria-modal');
+    notice.removeAttribute('aria-labelledby');
+    app.inert=false;
+  };
+  if(!event){dismiss();return;}
+  app.inert=true;
+  notice.setAttribute('role','dialog');
+  notice.setAttribute('aria-modal','true');
+  notice.setAttribute('aria-labelledby','activation-title');
+  notice.innerHTML='<div class="panel">'+powerIcon(event.card)+'<h2 id="activation-title">'+
+    h(room.players[event.player].name)+' played '+h(event.name)+'.</h2><p class="hint">'+h(event.effect)+'</p></div>';
+  notice.focus();
+  powerNoticeTimer=setTimeout(dismiss,event.remainingMs);
 }
 function selectedSetup(){const me=room.players[player],profile=TEAM_PROFILES[me.team];return \`<section class="panel">\${inviteBox()}<h2>Choose your team</h2><p class="hint">City teams only. Your opponent will choose a different team.</p><div class="team-grid">\${TEAMS.map(t=>\`<button class="team \${me.team===t?'selected':''}" data-team="\${h(t)}">\${h(t)}</button>\`).join('')}</div><div class="divider"></div>\${profile?\`<h2>\${h(me.team)}</h2><p class="hint">\${h(profile[0])}</p>\`:''}<h2>Pick two power cards</h2><p class="hint">\${profile?'Choose 2 of 3. A card is used once per half.':'Choose a city to see its power cards.'}</p><div class="powers">\${POWERS.filter(p=>profile?.slice(1).includes(p.id)).map(p=>\`<button class="power \${me.powers.includes(p.id)?'selected':''}" data-power="\${p.id}">\${powerTitle(p)}<small>\${p.detail}</small></button>\`).join('')}</div><button class="btn" id="ready" \${me.ready?'disabled':''}>\${me.ready?'You are ready ✓':'Lock in team & powers'}</button><div class="divider"></div>\${room.players.map((p,i)=>\`<div class="versus"><span>\${h(p.name||'Waiting for opponent')}</span><span class="vs">\${p.ready?\`READY · \${h(p.team)}\`:'CHOOSING…'}</span></div>\`).join('')}<p class="hint">\${room.players[1].name?'Both players lock in to continue.':'Share the code so your opponent can join.'}</p><button class="btn ghost" id="leave">Leave match</button></section>\`}
 function setupTossSummary(){
@@ -824,6 +860,34 @@ function diceRecap(){
   return '<div role="status"><h2>Dice results</h2>'+diceFaces(Object.keys(rolls),rolls)+(originalWhite?'<p class="hint">Star Receiver changed '+(originalWhite==='turn over'?'Turnover':'Incomplete')+' to Catch.</p>':'')+
     '<div class="matchup-outcome"><span>Distance total</span><strong class="outcome">'+total+' YDS</strong></div></div>';
 }
+function originalPowerResult(play){
+  const {originalRolls:rolls,special,spot}=play;
+  const white=rolls.white,cell=room.matchup?.cell;
+  const pending=(room.phase==='rolling'?room.pendingDice:[]).some(die=>!Object.hasOwn(play.bonusDice,die)&&rolls[die]===undefined);
+  if(pending)return 'Waiting for the original play dice.';
+  const total=Object.values(rolls).reduce((n,face)=>n+(typeof face==='number'?face:0),0);
+  if(white==='turn over')return 'Turnover · '+total+'-yard pass distance';
+  if(white==='incomplete'||cell==='x')return 'Incomplete pass';
+  if(special==='fieldGoal'&&Object.keys(rolls).length)return (total>=100-spot?'Field goal good':'Field goal missed')+' · '+total+' yards';
+  if(special==='punt'&&Object.keys(rolls).length)return total+'-yard punt'+(spot+total>=100?' · Touchback':'');
+  if(Object.keys(rolls).length)return total+'-yard '+(white==='catch'?'catch':'play');
+  if(cell==='5'||cell==='-5')return cell==='5'?'5-yard gain':'5-yard loss';
+  if(cell==='choice')return '15 yards or yellow die · original pass not played';
+  return special==='punt'?'Original punt replaced before rolling':'Original play replaced before rolling';
+}
+function powerPlayPanels(){
+  const play=room.powerPlay;
+  const card=POWERS.find(card=>card.id===play.card);
+  const normalDice=[...new Set([...Object.keys(play.originalRolls),...(room.phase==='rolling'?room.pendingDice:[])])]
+    .filter(die=>Object.hasOwn(play.originalRolls,die)||!Object.hasOwn(play.bonusDice,die));
+  const bonus=Object.keys(play.bonusDice);
+  const normal='<section class="panel"><h2>Original Play Result</h2><p class="hint">'+h(originalPowerResult(play))+'</p>'+
+    (normalDice.length?diceFaces(normalDice,play.originalRolls,room.diceRollers):'')+'</section>';
+  const bonusPanel=bonus.length?'<section class="panel power-roll-box"><h2>Power-Up Roll</h2>'+powerTitle(card)+
+    '<p class="hint">'+h(room.players[play.bonusDice[bonus[0]]].name)+' rolls.</p>'+diceFaces(bonus,play.bonusRolls,room.diceRollers)+'</section>':'';
+  return normal+bonusPanel+'<section class="panel"><h2>Power-Up Effect</h2>'+powerTitle(card)+'<p class="hint">'+
+    h(room.result?.powerImpact||play.effect)+'</p></section>';
+}
 function rolling(){
   const canRoll=room.pendingDice.some(die=>room.rolls[die]===undefined&&room.diceRollers[die]===player);
   const hint=canRoll?'Tap each glowing die to roll.':'Waiting for your opponent to roll.';
@@ -862,8 +926,9 @@ function nextPlayControls(){
 }
 function playAnimationPanel(){
   const {from,to,direction,flight,duration,elapsed}=room.playAnimation;
+  const delay=room.powerEvent?.remainingMs??-Math.min(duration,elapsed);
   const style='--from:'+from+'%;--to:'+to+'%;--direction:'+direction+
-    ';--duration:'+duration+'ms;--delay:-'+Math.min(duration,elapsed)+'ms';
+    ';--duration:'+duration+'ms;--delay:'+delay+'ms';
   const motion=flight?' resolution-flight':from!==to?' resolution-moving':'';
   const sprite=flight?'<span class="pixel-ball"></span>':
     '<span class="pixel-runner"><span class="pixel-legs"></span><span class="pixel-ball"></span></span>';
@@ -871,9 +936,9 @@ function playAnimationPanel(){
     '<div class="resolution-track"><span class="resolution-start"></span><div class="resolution-marker">'+
     '<div class="resolution-sprite">'+sprite+'</div></div></div></div>';
 }
-function resultPanel(){let r=room.result||{};return \`<div class="result"><div class="result-tag">\${room.phase==='over'?'FINAL RESULT':'PLAY RESULT'}</div><h1>\${h(r.headline||'PLAY COMPLETE')}</h1><p>\${h(r.note||\`\${r.yards>0?'Ball moves forward':r.yards<0?'Ball moves back':'Ball stays put'}\${r.yards?\` · \${Math.abs(r.yards)} yards\`:''}\`)}</p>\${r.powerImpact?\`<p>\${h(r.powerImpact)}</p>\`:''}</div>\${nextPlayControls()}\`}
-function game(){syncPowerNotice();let inside='';if(room.phase==='playing')inside=selectPlay();else if(room.phase==='power')inside=powerPhase();else if(room.phase==='choice')inside=player===room.offense?\`<div class="phase-title"><h2>Take the points?</h2><span class="clock">YOUR CALL</span></div><p class="hint">This matchup gives offense a choice: bank 15 yards or risk the yellow die.</p><div class="row"><button class="btn" data-choice="15">Take 15 yards</button><button class="btn secondary" data-choice="yellow">\${dieIcon("yellow")} Roll yellow</button></div>\`:\`<div class="wait"><span class="spin">◌</span><b>OFFENSE HAS THE CHOICE</b><p class="hint">Take a guaranteed 15 yards or roll the yellow die.</p></div>\`;else if(room.phase==='rolling')inside=rolling();else if(room.phase==='diceReveal')inside=diceRecap();else if(room.phase==='animating')inside=playAnimationPanel()+(room.diceReveal?diceRecap():'');else if(room.phase==='result'||room.phase==='over')inside=resultPanel();
-app.innerHTML=shell(\`<section class="hero" style="margin:18px 0 10px"><div class="eyebrow">\${h(room.code)} · \${room.phase==='over'?'FINAL':\`QUARTER \${room.quarter}\`}</div><h1 style="font-size:43px">Drive <span>on.</span></h1></section>\${scoreboard()}\${revealPanel()}\${room.diceReveal&&!['diceReveal','animating'].includes(room.phase)?\`<section class="panel">\${diceRecap()}</section>\`: ''}<section class="panel">\${inside}</section>\${room.phase==='over'?\`<div class="panel"><h2>\${room.winner==='TIE'?'IT’S A TIE':\`\${h(room.players[room.winner]?.team)} WINS!\`}</h2><button class="btn ghost" id="home">Exit match</button></div>\`:\`<button class="btn ghost" id="forfeit" \${forfeiting?'disabled':''}>Forfeit and exit</button>\`}<section class="panel"><div class="eyebrow">GAME FEED</div><div class="log">\${(room.log||[]).map(x=>\`<div>\${h(x.message)}</div>\`).join('')||'<div>Kickoff is almost here…</div>'}</div></section>\`);
+function resultPanel(){let r=room.result||{};return \`<div class="result"><div class="result-tag">\${room.powerPlay||room.phase==='over'?'Final Result':'PLAY RESULT'}</div><h1>\${h(r.headline||'PLAY COMPLETE')}</h1><p>\${h(r.note||\`\${r.yards>0?'Ball moves forward':r.yards<0?'Ball moves back':'Ball stays put'}\${r.yards?\` · \${Math.abs(r.yards)} yards\`:''}\`)}</p>\${r.powerImpact&&!room.powerPlay?\`<p>\${h(r.powerImpact)}</p>\`:''}</div>\${nextPlayControls()}\`}
+function game(){syncPowerNotice();let inside='';if(room.phase==='playing')inside=selectPlay();else if(room.phase==='power')inside=powerPhase();else if(room.phase==='choice')inside=player===room.offense?\`<div class="phase-title"><h2>Take the points?</h2><span class="clock">YOUR CALL</span></div><p class="hint">This matchup gives offense a choice: bank 15 yards or risk the yellow die.</p><div class="row"><button class="btn" data-choice="15">Take 15 yards</button><button class="btn secondary" data-choice="yellow">\${dieIcon("yellow")} Roll yellow</button></div>\`:\`<div class="wait"><span class="spin">◌</span><b>OFFENSE HAS THE CHOICE</b><p class="hint">Take a guaranteed 15 yards or roll the yellow die.</p></div>\`;else if(room.phase==='rolling'&&!room.powerPlay)inside=rolling();else if(room.phase==='diceReveal'&&!room.powerPlay)inside=diceRecap();else if(room.phase==='animating')inside=playAnimationPanel()+(room.diceReveal&&!room.powerPlay?diceRecap():'');else if(room.phase==='result'||room.phase==='over')inside=resultPanel();
+app.innerHTML=shell(\`<section class="hero" style="margin:18px 0 10px"><div class="eyebrow">\${h(room.code)} · \${room.phase==='over'?'FINAL':\`QUARTER \${room.quarter}\`}</div><h1 style="font-size:43px">Drive <span>on.</span></h1></section>\${scoreboard()}\${revealPanel()}\${room.powerPlay?powerPlayPanels():room.diceReveal&&!['diceReveal','animating'].includes(room.phase)?\`<section class="panel">\${diceRecap()}</section>\`:''}\${inside?\`<section class="panel">\${inside}</section>\`:''}\${room.phase==='over'?\`<div class="panel"><h2>\${room.winner==='TIE'?'IT’S A TIE':\`\${h(room.players[room.winner]?.team)} WINS!\`}</h2><button class="btn ghost" id="home">Exit match</button></div>\`:\`<button class="btn ghost" id="forfeit" \${forfeiting?'disabled':''}>Forfeit and exit</button>\`}<section class="panel"><div class="eyebrow">GAME FEED</div><div class="log">\${(room.log||[]).map(x=>\`<div>\${h(x.message)}</div>\`).join('')||'<div>Kickoff is almost here…</div>'}</div></section>\`);
 document.querySelectorAll('[data-art]').forEach(canvas=>drawPlayArt(canvas,Number(canvas.dataset.art),canvas.dataset.defense==='true'));
 const selectionCode=room.code,selectionStart=room.pickStartedAt;
 const activeSelection=()=>room?.phase==='playing'&&room.code===selectionCode&&room.pickStartedAt===selectionStart&&!transitioning&&!playWindowClosed();

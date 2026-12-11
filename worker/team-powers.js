@@ -32,7 +32,7 @@ export const POWERS = [
 ];
 
 export const POWER_ICONS = {
-  offense:{cards:['break','catch','star','scramble','slip'],pixels:[16,24,28,126,126,28,24,16]},
-  defense:{cards:['stuffed','coverage','sack','punch','tipped'],pixels:[126,126,66,90,90,66,60,24]},
-  special:{cards:['steel','clutch','punt','return','block'],pixels:[24,28,30,255,255,30,28,24]}
+  offense:{cards:['break','catch','star','scramble','slip'],pixels:[7,15,27,53,106,216,240,224]},
+  defense:{cards:['stuffed','coverage','sack','punch','tipped'],pixels:[0,120,108,102,102,108,120,0]},
+  special:{cards:['steel','clutch','punt','return','block'],pixels:[24,24,126,60,60,102,66,0]}
 };
