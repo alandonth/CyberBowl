@@ -3,6 +3,7 @@ import {PLAY_ART_SCRIPT} from './play-art.js';
 import {TEAM_PROFILES,POWERS,POWER_ICONS} from './team-powers.js';
 const TEAMS = ['New York','Miami','Washington','Los Angeles','Dallas','Minnesota','Indianapolis','Cleveland','Chicago','San Francisco','Denver','Seattle'];
 const PLAYS = ['Run Left','Run Right','Short Pass','Long Pass'];
+const REACTIONS = {'😂':'Laugh','💪':'Flex','😰':'Worried','😑':'Unimpressed'};
 // Rows are Defense; columns are Offense, matching the physical card alignment.
 const MATRIX = [
   ['-5','5','red','yellow'],
@@ -57,14 +58,14 @@ function rollerFor(s,die){
   return ['fumbleWhite','blockWhite','returnYellow'].includes(die)||(die==='blue'&&s.selectedPower==='sack')?1-s.offense:s.offense;
 }
 function visibleState(s,player){
-  const {pendingResolution,...state}=s;
+  const {pendingResolution,reactions=[],...state}=s;
   const noticeTime=s.powerEvent?Math.max(0,s.powerEvent.expiresAt-Date.now()):0;
   const powerEvent=noticeTime?{...s.powerEvent,remainingMs:noticeTime}:null;
   const readyRemainingMs=s.phase==='result'?Math.max(0,(s.readyUntil??Date.now()+READY_WINDOW_MS)-Date.now()):0;
   const playAnimation=s.playAnimation?{...s.playAnimation,elapsed:Math.max(0,Date.now()-s.playAnimation.startedAt)}:null;
   const offeredPowers=s.phase==='power'&&[0,1].includes(player)?powerOffers(s,player):[];
   const diceRollers=s.phase==='rolling'?Object.fromEntries(s.pendingDice.map(die=>[die,rollerFor(s,die)])):{};
-  return {...state,powerEvent,readyRemainingMs,playAnimation,diceRollers,fieldPosition:fieldPosition(s.spot),matchup:s.phase==='playing'||s.phase==='lobby'?null:s.matchup??playMatchup(s),offeredPowers,viewer:player,picks:s.phase==='playing'?{[player]:s.picks?.[player]}:s.picks,players:s.players.map((p,i)=>({...p,remainingPowers:p.powers.filter(id=>!p.used?.includes(id)).length,powers:i===player?p.powers:[],used:p.used||[]}))};
+  return {...state,gameVersion:s.gameVersion??s.version,reactions:reactions.filter(event=>Date.now()-event.at<4000),powerEvent,readyRemainingMs,playAnimation,diceRollers,fieldPosition:fieldPosition(s.spot),matchup:s.phase==='playing'||s.phase==='lobby'?null:s.matchup??playMatchup(s),offeredPowers,viewer:player,picks:s.phase==='playing'?{[player]:s.picks?.[player]}:s.picks,players:s.players.map((p,i)=>({...p,remainingPowers:p.powers.filter(id=>!p.used?.includes(id)).length,powers:i===player?p.powers:[],used:p.used||[]}))};
 }
 function pushLog(s,message){s.log.unshift({message,at:Date.now()});s.log=s.log.slice(0,14);}
 function moveSpot(s,yards){
@@ -408,6 +409,7 @@ async function mutate(env,code,fn){
     if(result?.error)return {error:result.error,status:result.status||400};
     if(result?.unchanged)return {state:s};
     s.version=version+1;
+    s.gameVersion=result?.reactionOnly?(s.gameVersion??version):s.version;
     if(env?.DB){const r=await env.DB.prepare('UPDATE matches SET state_json=?,version=?,updated_at=? WHERE code=? AND version=?').bind(JSON.stringify(s),s.version,Date.now(),code,version).run();if(!r.meta?.changes)continue;}
     else MEMORY.set(code,structuredClone(s));
     return {state:s,extra:result};
@@ -488,6 +490,16 @@ async function api(req,env,url){
   const out=await mutate(env,code,s=>{
     if(![0,1].includes(player))return {error:'Choose a player slot.'};
     if(!s.players[player].name)return {error:'That player has not joined yet.'};
+    if(url.pathname==='/api/reaction'){
+      const {id,emoji}=body;
+      if(['lobby','coinToss'].includes(s.phase))return {error:'Reactions open at kickoff.'};
+      if(typeof id!=='string'||!/^[\da-f-]{36}$/i.test(id)||!Object.hasOwn(REACTIONS,emoji))return {error:'Invalid reaction.'};
+      const now=Date.now();
+      const recent=(s.reactions??[]).filter(event=>now-event.at<30000);
+      if(recent.some(event=>event.player===player&&event.id===id))return {unchanged:true};
+      s.reactions=[...recent.slice(-63),{id,emoji,player,at:now}];
+      return {reactionOnly:true};
+    }
     if(url.pathname==='/api/forfeit'){
       if(s.phase==='over')return {unchanged:true};
       if(s.phase==='lobby')return {error:'Only active matches can be forfeited.'};
@@ -717,8 +729,18 @@ button.play-card[aria-pressed="true"]{outline:2px solid var(--lime);outline-offs
 .control-x{color:var(--red);font:700 19px/1 'VT323',monospace}
 .next-play-card .phase-title{margin-top:0}
 @media(max-width:380px){.match-header-controls .status{display:none}}
-</style></head><body><main id="app"></main><div id="power-notice" tabindex="-1"></div><script>
-const POWER_ICONS=${JSON.stringify(POWER_ICONS)};
+/* Shared reactions stay outside the gameplay controls. */
+.reaction-bar{display:flex;justify-content:flex-end;gap:5px;margin:10px 0 -6px}
+.reaction-bar button{display:grid;place-items:center;min-width:44px;min-height:44px;padding:0;border:1px solid #354759;border-radius:2px;background:#0c1e2b;font-size:21px}
+.reaction-bar button:focus-visible{outline:2px solid var(--lime);outline-offset:2px}
+.reaction-bar button:active{background:#20354b}
+#reaction-layer{position:fixed;inset:0;overflow:hidden;pointer-events:none;z-index:7}
+.floating-reaction{position:absolute;bottom:max(30px,env(safe-area-inset-bottom));font-size:42px;line-height:1;animation:reaction-rise 2s ease-out both}
+@keyframes reaction-rise{0%{transform:translateY(0) scale(.8);opacity:0}15%{opacity:.95}65%{opacity:.9}100%{transform:translateY(-130px) scale(1.1);opacity:0}}
+@keyframes reaction-fade{0%,60%{opacity:.9}100%{opacity:0}}
+@media(prefers-reduced-motion:reduce){.floating-reaction{animation-name:reaction-fade}}
+</style></head><body><main id="app"></main><div id="reaction-layer" aria-hidden="true"></div><div id="power-notice" tabindex="-1"></div><script>
+const POWER_ICONS=${JSON.stringify(POWER_ICONS)},REACTIONS=${JSON.stringify(REACTIONS)};
 const TEAM_PROFILES=${JSON.stringify(TEAM_PROFILES)},DIE_TYPES=${JSON.stringify(DIE_TYPES)};
 const POWERS=${JSON.stringify(POWERS)},TEAMS=${JSON.stringify(TEAMS)},PLAYS=${JSON.stringify(PLAYS)},MATRIX=${JSON.stringify(MATRIX)};
 ${PLAY_ART_SCRIPT}
@@ -726,7 +748,7 @@ let room=null,player=0,busy=false,polling=false,pollFailures=0,toastTimer=null,f
 const PICK_WINDOW_MS=${PICK_WINDOW_MS},POWER_WINDOW_MS=${POWER_WINDOW_MS};
 const app=document.querySelector('#app'),saved=JSON.parse(localStorage.getItem('cyberbowl-room')||'null');
 const h=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const api=async(path,body)=>{const r=await fetch('/api/'+path,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({...body,code:room?.code,player})});const d=await r.json();if(!r.ok)throw Error(d.error||'Something went wrong');if(room&&d.state?.code===room.code&&d.state.version>=room.version){room=d.state;render()}return d};
+const api=async(path,body)=>{const r=await fetch('/api/'+path,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({...body,code:room?.code,player})});const d=await r.json();if(!r.ok)throw Error(d.error||'Something went wrong');if(room&&d.state?.code===room.code&&d.state.version>=room.version){const sameGame=d.state.gameVersion===room.gameVersion;room=d.state;if(sameGame)syncReactions();else render()}return d};
 function toast(msg){let n=document.querySelector('.toast');if(n)n.remove();n=document.createElement('div');n.className='toast';n.textContent=msg;document.body.append(n);clearTimeout(toastTimer);toastTimer=setTimeout(()=>n.remove(),2300)}
 function shell(content,action=''){return \`<header class="top"><div class="brand"><div class="brand-mark">CB</div><div class="brand-name">CYBERBOWL<small>8-BIT FOOTBALL · 1.0</small></div></div><div class="match-header-controls"><div class="status">● LIVE MATCH</div>\${action}</div></header>\${content}<footer class="foot">TWO PLAYERS · ONE FIELD · NO HUDDLE TOO LONG</footer>\`}
 function landing(message=''){app.innerHTML=shell(\`\${message?\`<p class="panel" role="status">\${h(message)}</p>\`:''}<section class="hero"><div class="eyebrow">PICK YOUR PLAY. BEAT THE CLOCK.</div><h1>Call the<br><span>shot.</span></h1><p>Retro football strategy. Secret play cards. Big dice drama. Bring a friend into the game with one code.</p></section><section class="panel"><h2>Start a new match</h2><input class="field" id="name" maxlength="18" placeholder="Your player name" autocomplete="nickname"><button class="btn" id="create">Create game &amp; get a code</button><p class="hint">No account needed. Your friend joins with your 5-character code.</p></section><section class="panel"><h2>Join a match</h2><input class="field" id="joinname" maxlength="18" placeholder="Your player name" autocomplete="nickname"><input class="field" id="joincode" maxlength="5" placeholder="GAME CODE" style="text-transform:uppercase;letter-spacing:4px"><button class="btn secondary" id="join">Join the game</button></section>\`);
@@ -969,6 +991,7 @@ function exitMatch(message=''){
   localStorage.removeItem('cyberbowl-room');
   room=null;
   syncPowerNotice();
+  syncReactions();
   pollFailures=0;
   landing(message);
 }
@@ -1030,8 +1053,38 @@ function playAnimationPanel(){
     '<div class="resolution-sprite">'+sprite+'</div></div></div></div>';
 }
 function resultPanel(){let r=room.result||{};return \`<div class="result"><div class="result-tag">\${room.powerPlay||room.phase==='over'?'Final Result':'PLAY RESULT'}</div><h1>\${h(r.headline||'PLAY COMPLETE')}</h1><p>\${h(r.note||\`\${r.yards>0?'Ball moves forward':r.yards<0?'Ball moves back':'Ball stays put'}\${r.yards?\` · \${Math.abs(r.yards)} yards\`:''}\`)}</p>\${r.powerImpact?\`<p>\${h(r.powerImpact)}</p>\`:''}</div>\`}
-function game(){syncPowerNotice();let inside='';if(room.phase==='playing')inside=selectPlay();else if(room.phase==='power')inside=powerPhase();else if(room.phase==='choice')inside=player===room.offense?\`<div class="phase-title"><h2>Take the points?</h2><span class="clock">YOUR CALL</span></div><p class="hint">This matchup gives offense a choice: bank 15 yards or risk the yellow die.</p><div class="row"><button class="btn" data-choice="15">Take 15 yards</button><button class="btn secondary" data-choice="yellow">\${dieIcon("yellow")} Roll yellow</button></div>\`:\`<div class="wait"><span class="spin">◌</span><b>OFFENSE HAS THE CHOICE</b><p class="hint">Take a guaranteed 15 yards or roll the yellow die.</p></div>\`;else if(room.phase==='rolling'&&!room.powerPlay)inside=rolling();else if(room.phase==='diceReveal'&&!room.powerPlay)inside=diceRecap();else if(room.phase==='animating')inside=playAnimationPanel();else if(room.phase==='result'||room.phase==='over')inside=resultPanel();
-app.innerHTML=shell(\`<section class="hero" style="margin:18px 0 10px"><div class="eyebrow">\${h(room.code)} · \${room.phase==='over'?'FINAL':\`QUARTER \${room.quarter}\`}</div><h1 style="font-size:43px">Drive <span>on.</span></h1></section>\${scoreboard()}\${resolutionDetails()}\${inside?\`<section class="panel">\${inside}</section>\`:''}\${nextPlayControls()}\${room.phase==='over'?\`<div class="panel"><h2>\${room.winner==='TIE'?'IT’S A TIE':\`\${h(room.players[room.winner]?.team)} WINS!\`}</h2><button class="btn ghost" id="home">Exit match</button></div>\`:''}<section class="panel"><div class="eyebrow">GAME FEED</div><div class="log">\${(room.log||[]).map(x=>\`<div>\${h(x.message)}</div>\`).join('')||'<div>Kickoff is almost here…</div>'}</div></section>\`,room.phase==='over'?'':quitControl());
+let reactionRoom=null;
+const seenReactions=new Set();
+function syncReactions(){
+  const layer=document.querySelector('#reaction-layer');
+  if(reactionRoom!==room?.code){
+    reactionRoom=room?.code;
+    seenReactions.clear();
+    layer.replaceChildren();
+  }
+  for(const event of room?.reactions??[]){
+    const key=event.player+':'+event.id;
+    if(seenReactions.has(key)||!Object.hasOwn(REACTIONS,event.emoji))continue;
+    seenReactions.add(key);
+    const reaction=document.createElement('span');
+    reaction.className='floating-reaction';
+    reaction.textContent=event.emoji;
+    const offset=8+(parseInt(event.id.slice(-2),16)%18);
+    reaction.style[event.player===0?'left':'right']=offset+'%';
+    layer.append(reaction);
+    setTimeout(()=>reaction.remove(),2000);
+  }
+}
+function reactionBar(){
+  return '<div class="reaction-bar" role="group" aria-label="Match reactions">'+Object.entries(REACTIONS).map(([emoji,label])=>
+    '<button type="button" data-reaction="'+emoji+'" aria-label="'+label+'">'+emoji+'</button>').join('')+'</div>';
+}
+function game(){syncPowerNotice();syncReactions();let inside='';if(room.phase==='playing')inside=selectPlay();else if(room.phase==='power')inside=powerPhase();else if(room.phase==='choice')inside=player===room.offense?\`<div class="phase-title"><h2>Take the points?</h2><span class="clock">YOUR CALL</span></div><p class="hint">This matchup gives offense a choice: bank 15 yards or risk the yellow die.</p><div class="row"><button class="btn" data-choice="15">Take 15 yards</button><button class="btn secondary" data-choice="yellow">\${dieIcon("yellow")} Roll yellow</button></div>\`:\`<div class="wait"><span class="spin">◌</span><b>OFFENSE HAS THE CHOICE</b><p class="hint">Take a guaranteed 15 yards or roll the yellow die.</p></div>\`;else if(room.phase==='rolling'&&!room.powerPlay)inside=rolling();else if(room.phase==='diceReveal'&&!room.powerPlay)inside=diceRecap();else if(room.phase==='animating')inside=playAnimationPanel();else if(room.phase==='result'||room.phase==='over')inside=resultPanel();
+app.innerHTML=shell(\`<section class="hero" style="margin:18px 0 10px"><div class="eyebrow">\${h(room.code)} · \${room.phase==='over'?'FINAL':\`QUARTER \${room.quarter}\`}</div><h1 style="font-size:43px">Drive <span>on.</span></h1></section>\${scoreboard()}\${resolutionDetails()}\${inside?\`<section class="panel">\${inside}</section>\`:''}\${nextPlayControls()}\${room.phase==='over'?\`<div class="panel"><h2>\${room.winner==='TIE'?'IT’S A TIE':\`\${h(room.players[room.winner]?.team)} WINS!\`}</h2><button class="btn ghost" id="home">Exit match</button></div>\`:''}\${reactionBar()}<section class="panel"><div class="eyebrow">GAME FEED</div><div class="log">\${(room.log||[]).map(x=>\`<div>\${h(x.message)}</div>\`).join('')||'<div>Kickoff is almost here…</div>'}</div></section>\`,room.phase==='over'?'':quitControl());
+document.querySelectorAll('[data-reaction]').forEach(button=>button.onclick=async()=>{
+  try{await api('reaction',{emoji:button.dataset.reaction,id:crypto.randomUUID()});}
+  catch(e){toast(e.message);}
+});
 document.querySelectorAll('[data-art]').forEach(canvas=>drawPlayArt(canvas,canvas.dataset.art,canvas.dataset.defense==='true'));
 const selectionCode=room.code,selectionStart=room.pickStartedAt;
 const activeSelection=()=>room?.phase==='playing'&&room.code===selectionCode&&room.pickStartedAt===selectionStart&&!transitioning&&!playWindowClosed();
@@ -1161,7 +1214,9 @@ async function poll(){
       if(fresh.phase==='lobby'&&room.phase==='lobby'&&!local.ready&&!fresh.players[player].ready){
         fresh.players[player].team=local.team;fresh.players[player].powers=local.powers;
       }
-      room=fresh;save();render();
+      const sameGame=fresh.gameVersion===room.gameVersion;
+      room=fresh;save();
+      if(sameGame&&!recovered)syncReactions();else render();
     }
   }catch{
     if(room?.code===session.code&&++pollFailures===3){
