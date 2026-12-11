@@ -9,7 +9,6 @@ function drawPlayArt(canvas, play, defense) {
     {from:[72,35], route:[[72,25],[60,18],[41,18]], cover:[24,15,49,15], defenders:[[29,23],[49,19],[69,24]]},
     {from:[72,35], route:[[72,21],[60,11],[44,7]], cover:[14,5,68,13], defenders:[[22,13],[48,9],[74,13]]}
   ];
-  const {from,route,cover,defenders}=formations[play];
   const ink=defense?'#82ddff':'#ff886f';
   const helmet=defense?'#d5f6ff':'#ffe0ad';
   function rect(color,x,y,w,h) {
@@ -44,6 +43,32 @@ function drawPlayArt(canvas, play, defense) {
   rect('#8ab4a0',91,4,1,47);
   rect('#b1b888',5,36,86,1);
 
+  if(play==='punt'||play==='fieldGoal'){
+    const gold='#ffdd75';
+    const kickingFieldGoal=play==='fieldGoal';
+    const trajectory=kickingFieldGoal?[[40,42],[44,31],[49,21],[54,10]]:[[32,43],[42,28],[53,17],[64,13],[76,15]];
+    if(kickingFieldGoal){
+      rect('#224c3e',5,5,86,8);
+      rect(gold,40,5,2,12);
+      rect(gold,65,5,2,12);
+      rect(gold,40,15,27,2);
+      rect(gold,52,17,3,8);
+      player(47,44,'#ae8353','#ffe0ad');
+    }else{
+      [[52,29],[23,23],[76,22]].forEach(([x,y])=>player(x,y,'#6293a7','#91b8c3'));
+    }
+    [[29,35],[40,35],[53,35]].forEach(([x,y])=>player(x,y,'#aa7453','#ffe0ad'));
+    path(trajectory,gold,1);
+    const [ballX,ballY]=trajectory.at(-1);
+    rect('#a75629',ballX-2,ballY-1,5,3);
+    rect('#fff5e7',ballX,ballY,2,1);
+    const kickerX=kickingFieldGoal?35:27;
+    player(kickerX,45,gold,'#ffe0ad');
+    path([[kickerX+1,47],[kickerX+5,43]],'#fff5e7');
+    return;
+  }
+
+  const {from,route,cover,defenders}=formations[play];
   if(defense){
     const [x,y,w,h]=cover;
     rect('#2b5d71',x,y,w,h);

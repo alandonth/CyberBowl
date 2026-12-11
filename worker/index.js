@@ -60,10 +60,11 @@ function visibleState(s,player){
   const {pendingResolution,...state}=s;
   const noticeTime=s.powerEvent?Math.max(0,s.powerEvent.expiresAt-Date.now()):0;
   const powerEvent=noticeTime?{...s.powerEvent,remainingMs:noticeTime}:null;
+  const readyRemainingMs=s.phase==='result'?Math.max(0,(s.readyUntil??Date.now()+READY_WINDOW_MS)-Date.now()):0;
   const playAnimation=s.playAnimation?{...s.playAnimation,elapsed:Math.max(0,Date.now()-s.playAnimation.startedAt)}:null;
   const offeredPowers=s.phase==='power'&&[0,1].includes(player)?powerOffers(s,player):[];
   const diceRollers=s.phase==='rolling'?Object.fromEntries(s.pendingDice.map(die=>[die,rollerFor(s,die)])):{};
-  return {...state,powerEvent,playAnimation,diceRollers,fieldPosition:fieldPosition(s.spot),matchup:s.phase==='playing'||s.phase==='lobby'?null:s.matchup??playMatchup(s),offeredPowers,viewer:player,picks:s.phase==='playing'?{[player]:s.picks?.[player]}:s.picks,players:s.players.map((p,i)=>({...p,remainingPowers:p.powers.filter(id=>!p.used?.includes(id)).length,powers:i===player?p.powers:[],used:p.used||[]}))};
+  return {...state,powerEvent,readyRemainingMs,playAnimation,diceRollers,fieldPosition:fieldPosition(s.spot),matchup:s.phase==='playing'||s.phase==='lobby'?null:s.matchup??playMatchup(s),offeredPowers,viewer:player,picks:s.phase==='playing'?{[player]:s.picks?.[player]}:s.picks,players:s.players.map((p,i)=>({...p,remainingPowers:p.powers.filter(id=>!p.used?.includes(id)).length,powers:i===player?p.powers:[],used:p.used||[]}))};
 }
 function pushLog(s,message){s.log.unshift({message,at:Date.now()});s.log=s.log.slice(0,14);}
 function moveSpot(s,yards){
@@ -97,6 +98,7 @@ function nextPossession(s,{nextSpot=25,onDowns=false,receiving=false}={}){
 }
 const POWER_WINDOW_MS = 8000;
 const PICK_WINDOW_MS = 20000;
+const READY_WINDOW_MS = 20000;
 function powerOffers(s,player){
   if(s.powerDeclined?.includes(player))return [];
   const offense=player===s.offense,stage=s.powerStage??'before';
@@ -285,6 +287,7 @@ function resolveAnimation(s){
   finishPlay(s);
 }
 function finishPlay(s){
+  s.readyUntil=null;
   s.playAnimation=null;
   s.pendingResolution=null;
   s.powerStage=null;
@@ -295,8 +298,14 @@ function finishPlay(s){
     s.phase='result';
     s.resultId=s.version+1;
     s.nextReady=[false,false];
+    s.readyUntil=Date.now()+READY_WINDOW_MS;
   }
   s.pendingDice=[];s.rolls={};s.picks={};s.offensePlay=null;s.defensePlay=null;s.selectedPower=null;s.completedPass=null;s.powerStartedAt=null;s.pickStartedAt=null;
+}
+function startNextPlay(s){
+  s.nextReady=[true,true];
+  s.readyUntil=null;
+  s.phase='playing';s.matchup=null;s.diceReveal=null;s.result=null;s.picks={};s.selectedPower=null;s.powerPlay=null;s.pickStartedAt=Date.now();
 }
 const DICE_REVEAL_MS = 2200;
 function distanceTotal(rolls){
@@ -426,6 +435,15 @@ async function api(req,env,url){
       await mutate(env,code,r=>{
         if(r.phase!=='coinToss'||!r.coinToss?.kickoffAt||Date.now()<r.coinToss.kickoffAt)return {unchanged:true};
         kickoff(r);
+      });
+    }else if(s.phase==='result'&&(!s.readyUntil||Date.now()>=s.readyUntil)){
+      await mutate(env,code,r=>{
+        if(r.phase!=='result')return {unchanged:true};
+        if(!r.readyUntil){
+          r.resultId=r.resultId??r.version;
+          r.readyUntil=Date.now()+READY_WINDOW_MS;
+        }else if(Date.now()>=r.readyUntil)startNextPlay(r);
+        else return {unchanged:true};
       });
     }else if(s.phase==='playing'&&s.pickStartedAt&&Date.now()-s.pickStartedAt>=PICK_WINDOW_MS){
       await mutate(env,code,r=>{
@@ -580,13 +598,15 @@ async function api(req,env,url){
       const resultId=s.resultId??s.version;
       if(s.phase!=='result'||(body.resultId!==undefined&&body.resultId!==resultId)||
         (body.resultId===undefined&&body.version!==undefined&&body.version!==s.version))return {error:'This result is no longer active.'};
+      if(s.readyUntil&&Date.now()>=s.readyUntil){startNextPlay(s);return;}
       if(s.nextReady?.[player])return {unchanged:true};
       s.resultId=resultId;
+      s.readyUntil=s.readyUntil??Date.now()+READY_WINDOW_MS;
       s.nextReady=s.nextReady??[false,false];
       s.nextReady[player]=true;
       if(!s.nextReady.every(Boolean))return;
 
-      s.phase='playing';s.matchup=null;s.diceReveal=null;s.result=null;s.picks={};s.selectedPower=null;s.powerPlay=null;s.pickStartedAt=Date.now();
+      startNextPlay(s);
       return;
     }
     return {error:'Unknown action.',status:404};
@@ -612,7 +632,7 @@ button.play-card[aria-pressed="true"]{outline:2px solid var(--lime);outline-offs
 .play-tabs [data-play-tab="offense"][aria-pressed="true"]{background:#96373e}
 .play-tabs [data-play-tab="special"][aria-pressed="true"]{background:#ffdd75;color:#101728}
 .play-tabs button:focus-visible{outline:2px solid var(--lime);outline-offset:-3px}
-.play-card.special{--card-ink:#ffdd75;--card-shade:#242335;min-height:72px;padding:12px}
+.play-card.special{--card-ink:#ffdd75;--card-shade:#342b21}
 #lock-play{margin-top:12px}
 #lock-play:disabled{opacity:.6}
 .card-side{display:block;color:var(--card-ink);font-size:14px;letter-spacing:.08em}
@@ -674,6 +694,14 @@ button.play-card[aria-pressed="true"]{outline:2px solid var(--lime);outline-offs
 #power-notice h2{font-size:clamp(17px,4.2vw,25px);line-height:1.4;margin:12px 0}
 #power-notice .power-icon{margin:auto}
 .power-roll-box{border-color:var(--orange);background:#25232d}
+/* Secondary match controls */
+#passpower,#forfeit{border:1px solid #354759;background:#0c1e2b;color:var(--white);box-shadow:none}
+#passpower{min-height:48px}
+#forfeit{display:inline-flex;align-items:center;gap:5px;padding:0 8px;min-height:44px;font:9px 'Press Start 2P',monospace}
+.match-header-controls{display:flex;align-items:center;gap:8px}
+.control-x{color:var(--red);font:700 19px/1 'VT323',monospace}
+.next-play-card .phase-title{margin-top:0}
+@media(max-width:380px){.match-header-controls .status{display:none}}
 </style></head><body><main id="app"></main><div id="power-notice" tabindex="-1"></div><script>
 const POWER_ICONS=${JSON.stringify(POWER_ICONS)};
 const TEAM_PROFILES=${JSON.stringify(TEAM_PROFILES)},DIE_TYPES=${JSON.stringify(DIE_TYPES)};
@@ -685,7 +713,7 @@ const app=document.querySelector('#app'),saved=JSON.parse(localStorage.getItem('
 const h=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const api=async(path,body)=>{const r=await fetch('/api/'+path,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({...body,code:room?.code,player})});const d=await r.json();if(!r.ok)throw Error(d.error||'Something went wrong');if(room&&d.state?.code===room.code&&d.state.version>=room.version){room=d.state;render()}return d};
 function toast(msg){let n=document.querySelector('.toast');if(n)n.remove();n=document.createElement('div');n.className='toast';n.textContent=msg;document.body.append(n);clearTimeout(toastTimer);toastTimer=setTimeout(()=>n.remove(),2300)}
-function shell(content){return \`<header class="top"><div class="brand"><div class="brand-mark">CB</div><div class="brand-name">CYBERBOWL<small>8-BIT FOOTBALL · 1.0</small></div></div><div class="status">● LIVE MATCH</div></header>\${content}<footer class="foot">TWO PLAYERS · ONE FIELD · NO HUDDLE TOO LONG</footer>\`}
+function shell(content,action=''){return \`<header class="top"><div class="brand"><div class="brand-mark">CB</div><div class="brand-name">CYBERBOWL<small>8-BIT FOOTBALL · 1.0</small></div></div><div class="match-header-controls"><div class="status">● LIVE MATCH</div>\${action}</div></header>\${content}<footer class="foot">TWO PLAYERS · ONE FIELD · NO HUDDLE TOO LONG</footer>\`}
 function landing(message=''){app.innerHTML=shell(\`\${message?\`<p class="panel" role="status">\${h(message)}</p>\`:''}<section class="hero"><div class="eyebrow">PICK YOUR PLAY. BEAT THE CLOCK.</div><h1>Call the<br><span>shot.</span></h1><p>Retro football strategy. Secret play cards. Big dice drama. Bring a friend into the game with one code.</p></section><section class="panel"><h2>Start a new match</h2><input class="field" id="name" maxlength="18" placeholder="Your player name" autocomplete="nickname"><button class="btn" id="create">Create game &amp; get a code</button><p class="hint">No account needed. Your friend joins with your 5-character code.</p></section><section class="panel"><h2>Join a match</h2><input class="field" id="joinname" maxlength="18" placeholder="Your player name" autocomplete="nickname"><input class="field" id="joincode" maxlength="5" placeholder="GAME CODE" style="text-transform:uppercase;letter-spacing:4px"><button class="btn secondary" id="join">Join the game</button></section>\`);
 document.querySelector('#create').onclick=async()=>{try{busy=true;const r=await fetch('/api/create',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({name:document.querySelector('#name').value})});const d=await r.json();if(!r.ok)throw Error(d.error);player=d.player;room=d.state;save();render()}catch(e){toast(e.message)}finally{busy=false}};
 document.querySelector('#join').onclick=async()=>{try{const r=await fetch('/api/join',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({name:document.querySelector('#joinname').value,code:document.querySelector('#joincode').value})});const d=await r.json();if(!r.ok)throw Error(d.error);room=d.state;player=d.player;save();render()}catch(e){toast(e.message)}};
@@ -771,16 +799,18 @@ function outcomeChip(cell,compact=false){
   return '<span class="outcome">'+label+'</span>';
 }
 function playCard(index,defense,interactive=false){
+  const special={punt:['Punt','Kick deep downfield'],fieldGoal:['Field Goal','Kick through the posts']}[index];
   const descriptions=defense?['Cover the left edge','Cover the right edge','Close the short lanes','Protect the deep field']:
     ['Sweep outside left','Sweep outside right','Cut across underneath','Break deep upfield'];
-  const title=PLAYS[index];
+  const title=special?special[0]:PLAYS[index];
   const stats=defense&&interactive?'<span class="card-matchups"><span class="card-side">VS OFFENSE</span>'+
     MATRIX[index].map((cell,i)=>'<span class="card-line"><span>'+PLAYS[i]+'</span>'+outcomeChip(cell,true)+'</span>').join('')+'</span>':'';
   const tag=interactive?'button':'article';
-  return '<'+tag+' class="play-card '+(defense?'defense':'offense')+'"'+(interactive?' type="button" data-play="'+title+'"':'')+'>'+
-    '<span class="card-side">'+(defense?'DEFENSE':'OFFENSE')+'</span><strong class="card-name">'+title+'</strong>'+
+  const action=special?'data-special="'+index+'"':'data-play="'+title+'"';
+  return '<'+tag+' class="play-card '+(special?'special':defense?'defense':'offense')+'"'+(interactive?' type="button" '+action:'')+'>'+
+    '<span class="card-side">'+(special?'SPECIAL TEAMS':defense?'DEFENSE':'OFFENSE')+'</span><strong class="card-name">'+title+'</strong>'+
     '<canvas width="96" height="54" data-art="'+index+'" data-defense="'+defense+'" aria-hidden="true"></canvas>'+
-    '<span class="card-description">'+descriptions[index]+'</span>'+stats+'</'+tag+'>';
+    '<span class="card-description">'+(special?special[1]:descriptions[index])+'</span>'+stats+'</'+tag+'>';
 }
 function revealPanel(){
   if(!room.matchup)return '';
@@ -848,8 +878,7 @@ function selectPlay(){
     [['offense','OFFENSE'],['special','SPECIAL TEAMS']].map(([id,name])=>'<button type="button" data-play-tab="'+id+
       '" aria-pressed="'+(tab===id)+'">'+name+'</button>').join('')+'</div>':'';
   const choices=offense&&tab==='special'
-    ? [['punt','Punt'],['fieldGoal','Field Goal']].map(([id,name])=>'<button type="button" class="play-card special" data-special="'+id+
-      '"><strong class="card-name">'+name+'</strong></button>').join('')
+    ? ['punt','fieldGoal'].map(id=>playCard(id,false,true)).join('')
     : PLAYS.map((_,i)=>playCard(i,!offense,true)).join('');
   return header+tabs+'<p class="hint">Highlight a '+(offense&&tab==='special'?'kick':'card')+
     ', then lock it in. Unlocked plays are chosen at random when the clock expires.</p>'+
@@ -864,7 +893,7 @@ function powerPhase(){
       ['blue','red','yellow'].map(die=>'<button class="btn secondary" data-use="clutch" data-reroll="'+die+'" '+(secs?'':'disabled')+'>'+die+'</button>').join('')+'</div></div>'
     : '<button class="power" data-use="'+card.id+'" '+(secs?'':'disabled')+'>'+powerTitle(card)+'<small>'+card.detail+'</small></button>').join('');
   return '<div class="phase-title"><h2>Power play?</h2><span class="clock">0:'+String(secs).padStart(2,'0')+'</span></div>'+
-    (cards.length?'<div class="powers">'+options+'</div><button class="btn secondary" id="passpower" '+(secs?'':'disabled')+'>Decline power cards</button>':
+    (cards.length?'<div class="powers">'+options+'</div><button class="btn ghost" id="passpower" '+(secs?'':'disabled')+'><span class="control-x" aria-hidden="true">×</span> Decline Power Cards</button>':
       '<div class="wait">Waiting for the power-up window to close…</div>');
 }
 function diceFaces(dice,rolls,rollers={}){
@@ -945,11 +974,33 @@ async function forfeitMatch(){
     if(currentButton)currentButton.disabled=false;
   }
 }
+let readyClockKey=null,readyClockEnd=0;
+function readySeconds(){
+  const key=room.code+':'+(room.resultId??room.version);
+  if(key!==readyClockKey){
+    readyClockKey=key;
+    readyClockEnd=Date.now()+room.readyRemainingMs;
+  }
+  return Math.max(0,Math.ceil((readyClockEnd-Date.now())/1000));
+}
 function nextPlayControls(){
   if(room.phase!=='result')return '';
   const statuses=room.players.map((team,index)=>room.nextReady?.[index]?h(team.name)+': Ready':'Waiting for '+h(team.name));
-  return '<div class="versus" role="status">'+statuses.map(status=>'<span>'+status+'</span>').join('')+
-    '</div><button class="btn" id="next" '+(room.nextReady?.[player]?'disabled':'')+'>Call Next Play</button>';
+  const seconds=readySeconds();
+  return '<section class="panel next-play-card"><div class="phase-title"><h2>Get ready</h2>'+
+    '<span class="clock" aria-label="Ready timer">0:'+String(seconds).padStart(2,'0')+'</span></div>'+
+    '<div class="versus" role="status">'+statuses.map(status=>'<span>'+status+'</span>').join('')+
+    '</div><button class="btn" id="next" '+(room.nextReady?.[player]?'disabled':'')+'>Call Next Play</button></section>';
+}
+function quitControl(){
+  return '<button type="button" id="forfeit" aria-label="Quit match" '+(forfeiting?'disabled':'')+
+    '><span class="control-x" aria-hidden="true">×</span> QUIT</button>';
+}
+function resolutionDetails(){
+  if(!['power','choice','rolling','diceReveal'].includes(room.phase))return '';
+  const dice=room.powerPlay?powerPlayPanels():room.diceReveal&&room.phase!=='diceReveal'
+    ?'<section class="panel">'+diceRecap()+'</section>':'';
+  return revealPanel()+dice;
 }
 function playAnimationPanel(){
   const {from,to,direction,flight,duration,elapsed}=room.playAnimation;
@@ -963,10 +1014,10 @@ function playAnimationPanel(){
     '<div class="resolution-track"><span class="resolution-start"></span><div class="resolution-marker">'+
     '<div class="resolution-sprite">'+sprite+'</div></div></div></div>';
 }
-function resultPanel(){let r=room.result||{};return \`<div class="result"><div class="result-tag">\${room.powerPlay||room.phase==='over'?'Final Result':'PLAY RESULT'}</div><h1>\${h(r.headline||'PLAY COMPLETE')}</h1><p>\${h(r.note||\`\${r.yards>0?'Ball moves forward':r.yards<0?'Ball moves back':'Ball stays put'}\${r.yards?\` · \${Math.abs(r.yards)} yards\`:''}\`)}</p>\${r.powerImpact&&!room.powerPlay?\`<p>\${h(r.powerImpact)}</p>\`:''}</div>\${nextPlayControls()}\`}
-function game(){syncPowerNotice();let inside='';if(room.phase==='playing')inside=selectPlay();else if(room.phase==='power')inside=powerPhase();else if(room.phase==='choice')inside=player===room.offense?\`<div class="phase-title"><h2>Take the points?</h2><span class="clock">YOUR CALL</span></div><p class="hint">This matchup gives offense a choice: bank 15 yards or risk the yellow die.</p><div class="row"><button class="btn" data-choice="15">Take 15 yards</button><button class="btn secondary" data-choice="yellow">\${dieIcon("yellow")} Roll yellow</button></div>\`:\`<div class="wait"><span class="spin">◌</span><b>OFFENSE HAS THE CHOICE</b><p class="hint">Take a guaranteed 15 yards or roll the yellow die.</p></div>\`;else if(room.phase==='rolling'&&!room.powerPlay)inside=rolling();else if(room.phase==='diceReveal'&&!room.powerPlay)inside=diceRecap();else if(room.phase==='animating')inside=playAnimationPanel()+(room.diceReveal&&!room.powerPlay?diceRecap():'');else if(room.phase==='result'||room.phase==='over')inside=resultPanel();
-app.innerHTML=shell(\`<section class="hero" style="margin:18px 0 10px"><div class="eyebrow">\${h(room.code)} · \${room.phase==='over'?'FINAL':\`QUARTER \${room.quarter}\`}</div><h1 style="font-size:43px">Drive <span>on.</span></h1></section>\${scoreboard()}\${revealPanel()}\${room.powerPlay?powerPlayPanels():room.diceReveal&&!['diceReveal','animating'].includes(room.phase)?\`<section class="panel">\${diceRecap()}</section>\`:''}\${inside?\`<section class="panel">\${inside}</section>\`:''}\${room.phase==='over'?\`<div class="panel"><h2>\${room.winner==='TIE'?'IT’S A TIE':\`\${h(room.players[room.winner]?.team)} WINS!\`}</h2><button class="btn ghost" id="home">Exit match</button></div>\`:\`<button class="btn ghost" id="forfeit" \${forfeiting?'disabled':''}>Forfeit and exit</button>\`}<section class="panel"><div class="eyebrow">GAME FEED</div><div class="log">\${(room.log||[]).map(x=>\`<div>\${h(x.message)}</div>\`).join('')||'<div>Kickoff is almost here…</div>'}</div></section>\`);
-document.querySelectorAll('[data-art]').forEach(canvas=>drawPlayArt(canvas,Number(canvas.dataset.art),canvas.dataset.defense==='true'));
+function resultPanel(){let r=room.result||{};return \`<div class="result"><div class="result-tag">\${room.powerPlay||room.phase==='over'?'Final Result':'PLAY RESULT'}</div><h1>\${h(r.headline||'PLAY COMPLETE')}</h1><p>\${h(r.note||\`\${r.yards>0?'Ball moves forward':r.yards<0?'Ball moves back':'Ball stays put'}\${r.yards?\` · \${Math.abs(r.yards)} yards\`:''}\`)}</p>\${r.powerImpact?\`<p>\${h(r.powerImpact)}</p>\`:''}</div>\`}
+function game(){syncPowerNotice();let inside='';if(room.phase==='playing')inside=selectPlay();else if(room.phase==='power')inside=powerPhase();else if(room.phase==='choice')inside=player===room.offense?\`<div class="phase-title"><h2>Take the points?</h2><span class="clock">YOUR CALL</span></div><p class="hint">This matchup gives offense a choice: bank 15 yards or risk the yellow die.</p><div class="row"><button class="btn" data-choice="15">Take 15 yards</button><button class="btn secondary" data-choice="yellow">\${dieIcon("yellow")} Roll yellow</button></div>\`:\`<div class="wait"><span class="spin">◌</span><b>OFFENSE HAS THE CHOICE</b><p class="hint">Take a guaranteed 15 yards or roll the yellow die.</p></div>\`;else if(room.phase==='rolling'&&!room.powerPlay)inside=rolling();else if(room.phase==='diceReveal'&&!room.powerPlay)inside=diceRecap();else if(room.phase==='animating')inside=playAnimationPanel();else if(room.phase==='result'||room.phase==='over')inside=resultPanel();
+app.innerHTML=shell(\`<section class="hero" style="margin:18px 0 10px"><div class="eyebrow">\${h(room.code)} · \${room.phase==='over'?'FINAL':\`QUARTER \${room.quarter}\`}</div><h1 style="font-size:43px">Drive <span>on.</span></h1></section>\${scoreboard()}\${resolutionDetails()}\${inside?\`<section class="panel">\${inside}</section>\`:''}\${nextPlayControls()}\${room.phase==='over'?\`<div class="panel"><h2>\${room.winner==='TIE'?'IT’S A TIE':\`\${h(room.players[room.winner]?.team)} WINS!\`}</h2><button class="btn ghost" id="home">Exit match</button></div>\`:''}<section class="panel"><div class="eyebrow">GAME FEED</div><div class="log">\${(room.log||[]).map(x=>\`<div>\${h(x.message)}</div>\`).join('')||'<div>Kickoff is almost here…</div>'}</div></section>\`,room.phase==='over'?'':quitControl());
+document.querySelectorAll('[data-art]').forEach(canvas=>drawPlayArt(canvas,canvas.dataset.art,canvas.dataset.defense==='true'));
 const selectionCode=room.code,selectionStart=room.pickStartedAt;
 const activeSelection=()=>room?.phase==='playing'&&room.code===selectionCode&&room.pickStartedAt===selectionStart&&!transitioning&&!playWindowClosed();
 const highlight=button=>{
@@ -1035,7 +1086,7 @@ function coinTossScreen(){
       : '<div class="wait">Waiting for '+h(winner.name)+' to choose which half to open.</div>';
   }
   const matchup=room.players.map(p=>h(p.team||p.name)).join(' vs ');
-  app.innerHTML=shell('<section class="panel"><h2>Coin toss</h2><p class="hint">'+matchup+'</p>'+content+'</section><button class="btn ghost" id="forfeit">Forfeit and exit</button>');
+  app.innerHTML=shell('<section class="panel"><h2>Coin toss</h2><p class="hint">'+matchup+'</p>'+content+'</section>',quitControl());
   const bind=(selector,path,key,dataset)=>document.querySelectorAll(selector).forEach(button=>button.onclick=async()=>{
     button.disabled=true;
     try{await playTransition(path,{[key]:button.dataset[dataset]});}
@@ -1104,14 +1155,26 @@ async function poll(){
   }finally{polling=false;}
 }
 if(saved)resumeMatch(saved);else landing();
-setInterval(poll,900);setInterval(()=>{const c=document.querySelector('.clock');if(c&&room&&['playing','power'].includes(room.phase)){const total=room.phase==='playing'?PICK_WINDOW_MS/1000:POWER_WINDOW_MS/1000,start=room.phase==='playing'?room.pickStartedAt:room.powerStartedAt;let s=Math.max(0,total-Math.floor((Date.now()-(start||Date.now()))/1000));const timeText=\`0:\${String(s).padStart(2,'0')}\`;c.textContent=timeText;
-  if(room.phase==='playing'&&s===0)updatePlayControls();
-  if(room.phase==='power'&&s===0){
+setInterval(poll,900);
+setInterval(()=>{
+  const clock=document.querySelector('.clock');
+  if(!clock||!room)return;
+  if(room.phase==='result'){
+    clock.textContent='0:'+String(readySeconds()).padStart(2,'0');
+    return;
+  }
+  if(!['playing','power'].includes(room.phase))return;
+  const total=room.phase==='playing'?PICK_WINDOW_MS:POWER_WINDOW_MS;
+  const start=room.phase==='playing'?room.pickStartedAt:room.powerStartedAt;
+  const seconds=Math.max(0,Math.ceil((total-(Date.now()-start))/1000));
+  clock.textContent='0:'+String(seconds).padStart(2,'0');
+  if(room.phase==='playing'&&seconds===0)updatePlayControls();
+  if(room.phase==='power'&&seconds===0){
     document.querySelectorAll('[data-use]').forEach(button=>button.disabled=true);
     const decline=document.querySelector('#passpower');
     if(decline)decline.disabled=true;
   }
-}},250);
+},250);
 if('serviceWorker'in navigator)navigator.serviceWorker.register('/sw.js').catch(()=>{});
 </script></body></html>`;
 
