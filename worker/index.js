@@ -687,7 +687,12 @@ function save(){localStorage.setItem('cyberbowl-room',JSON.stringify({code:room.
 function inviteBox(){return \`<div class="eyebrow">GAME \${h(room.code)}</div><div class="codebox"><div><div class="hint">INVITE CODE</div><div class="code">\${h(room.code)}</div></div><button class="btn ghost" id="share" style="width:auto;min-height:40px;padding:9px 12px;font-size:14px">Share</button></div>\`}
 function powerIcon(id){
   const [type,icon]=Object.entries(POWER_ICONS).find(([,icon])=>icon.cards.includes(id));
-  const pixels=icon.pixels.flatMap((row,y)=>Array.from({length:8},(_,x)=>row&(1<<(7-x))?((x*2)+'px '+(y*2)+'px currentColor'):null).filter(Boolean));
+  const pixels=icon.pixels.flatMap((row,y)=>Array.from({length:8},(_,x)=>{
+    const mask=1<<(7-x);
+    if(!(row&mask))return null;
+    const color=icon.laces?.[y]&mask?'#fff5e7':'currentColor';
+    return (x*2)+'px '+(y*2)+'px '+color;
+  }).filter(Boolean));
   return '<span class="power-icon '+type+'" aria-hidden="true" style="--pixels:'+pixels.join(',')+'"></span>';
 }
 function powerTitle(card){
