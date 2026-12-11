@@ -23,10 +23,16 @@ export const POWERS = [
   {id:'coverage',name:'Double Coverage',detail:'Force an incomplete pass.'},
   {id:'sack',name:'QB Sack',detail:'Replace the pass with a 3-yard loss.'},
   {id:'punch',name:'Punch the Ball',detail:'Roll white. Turnover forces a fumble at the end of the run.'},
-  {id:'tipped',name:'Ball Tipped',detail:'Use one white die to determine the pass result.'},
+  {id:'tipped',name:'Ball Tipped',detail:'Defense forces a white-die pass check.'},
   {id:'steel',name:'Steel Toe',detail:'Add an extra red die to the field goal.'},
   {id:'clutch',name:'Clutch Kicker',detail:'Choose one distance die to reroll before the kick is settled.'},
   {id:'punt',name:'Punt Specialist',detail:'Make the receiving team start at its own 5.'},
   {id:'return',name:'Punt Return',detail:'Roll yellow for return yards on a punt that stays in play.'},
   {id:'block',name:'Punt Block',detail:'Roll white. Turnover gives the receiving team the ball at the line of scrimmage.'}
 ];
+
+export const POWER_ICONS = {
+  offense:{cards:['break','catch','star','scramble','slip'],pixels:[16,24,28,126,126,28,24,16]},
+  defense:{cards:['stuffed','coverage','sack','punch','tipped'],pixels:[126,126,66,90,90,66,60,24]},
+  special:{cards:['steel','clutch','punt','return','block'],pixels:[24,28,30,255,255,30,28,24]}
+};

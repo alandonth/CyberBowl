@@ -1,6 +1,6 @@
 import {PLAY_ART_SCRIPT} from './play-art.js';
 
-import {TEAM_PROFILES,POWERS} from './team-powers.js';
+import {TEAM_PROFILES,POWERS,POWER_ICONS} from './team-powers.js';
 const TEAMS = ['New York','Miami','Washington','Los Angeles','Dallas','Minnesota','Indianapolis','Cleveland','Chicago','San Francisco','Denver','Seattle'];
 const PLAYS = ['Run Left','Run Right','Short Pass','Long Pass'];
 // Rows are Defense; columns are Offense, matching the physical card alignment.
@@ -58,10 +58,12 @@ function rollerFor(s,die){
 }
 function visibleState(s,player){
   const {pendingResolution,...state}=s;
+  const noticeTime=s.powerEvent?Math.max(0,s.powerEvent.expiresAt-Date.now()):0;
+  const powerEvent=noticeTime?{...s.powerEvent,remainingMs:noticeTime}:null;
   const playAnimation=s.playAnimation?{...s.playAnimation,elapsed:Math.max(0,Date.now()-s.playAnimation.startedAt)}:null;
   const offeredPowers=s.phase==='power'&&[0,1].includes(player)?powerOffers(s,player):[];
   const diceRollers=s.phase==='rolling'?Object.fromEntries(s.pendingDice.map(die=>[die,rollerFor(s,die)])):{};
-  return {...state,playAnimation,diceRollers,fieldPosition:fieldPosition(s.spot),matchup:s.phase==='playing'||s.phase==='lobby'?null:s.matchup??playMatchup(s),offeredPowers,viewer:player,picks:s.phase==='playing'?{[player]:s.picks?.[player]}:s.picks,players:s.players.map((p,i)=>({...p,powers:i===player?p.powers:[],used:p.used||[]}))};
+  return {...state,powerEvent,playAnimation,diceRollers,fieldPosition:fieldPosition(s.spot),matchup:s.phase==='playing'||s.phase==='lobby'?null:s.matchup??playMatchup(s),offeredPowers,viewer:player,picks:s.phase==='playing'?{[player]:s.picks?.[player]}:s.picks,players:s.players.map((p,i)=>({...p,remainingPowers:p.powers.filter(id=>!p.used?.includes(id)).length,powers:i===player?p.powers:[],used:p.used||[]}))};
 }
 function pushLog(s,message){s.log.unshift({message,at:Date.now()});s.log=s.log.slice(0,14);}
 function moveSpot(s,yards){
@@ -98,7 +100,7 @@ const PICK_WINDOW_MS = 20000;
 function powerOffers(s,player){
   if(s.powerDeclined?.includes(player))return [];
   const offense=player===s.offense,stage=s.powerStage??'before';
-  if(s.selectedPower&&stage!=='star')return [];
+  if(s.selectedPower||s.reactedWithStar)return [];
   let eligible=[];
   if(stage==='star'&&offense)eligible=['star'];
   if(stage==='catch'&&offense)eligible=['catch'];
@@ -155,6 +157,7 @@ function startKickRoll(s){
 }
 function usePower(s,id,die){
   s.powerStartedAt=null;
+  s.selectedPower=id;
   if(id==='star'){
     s.reactedWithStar=true;
     s.rolls.white='catch';
@@ -163,7 +166,6 @@ function usePower(s,id,die){
     finishPassRoll(s);
     return;
   }
-  s.selectedPower=id;
   switch(id){
     case 'stuffed': animatePlay(s,{kind:'stuffed',yards:0,note:'Defense shuts it down at the line.'});return;
     case 'coverage': animatePlay(s,{kind:'incomplete',yards:0});return;
@@ -226,14 +228,33 @@ function animatePlay(s,resolution){
   s.pickStartedAt=null;
   s.powerStartedAt=null;
 }
+function powerImpact(id,rolls,die){
+  switch(id){
+    case 'break': return `Break Tackle added ${rolls.breakBlue} yards to the run.`;
+    case 'slip': return `Slip the Tackle replaced the loss with a ${rolls.slipBlue}-yard run.`;
+    case 'star': return 'Star Receiver changed the white-die result to Catch.';
+    case 'tipped': return `Ball Tipped forced a pass check that rolled ${rolls.white==='turn over'?'Turnover':rolls.white==='catch'?'Catch':'Incomplete'}.`;
+    case 'punch': return rolls.fumbleWhite==='turn over'?'Punch the Ball forced a fumble.':'Punch the Ball left the run result unchanged.';
+    case 'steel': return `Steel Toe added ${rolls.extraRed} yards to the kick total.`;
+    case 'clutch': return die?`Clutch Kicker rerolled ${die} for ${rolls[die]} yards.`:'';
+    case 'return': return `Punt Return added ${rolls.returnYellow} return yards.`;
+    case 'block': return rolls.blockWhite==='turn over'?'Punt Block stopped the kick.':'Punt Block left the punt in play.';
+    default: return '';
+  }
+}
 function finishAnimation(s){
+  const impact=powerImpact(s.selectedPower,s.rolls,s.powerEvent?.die);
+  resolveAnimation(s);
+  if(impact&&s.result)s.result.powerImpact=impact;
+}
+function resolveAnimation(s){
   const {kind,yards,note,power}=s.pendingResolution;
   const appliedPower=s.selectedPower??power;
   if(appliedPower){
     const defense=['stuffed','sack','coverage','punch','tipped','return','block'].includes(appliedPower);
     consumePower(s,defense?1-s.offense:s.offense,appliedPower);
   }
-  if(s.reactedWithStar)consumePower(s,s.offense,'star');
+  if(s.reactedWithStar&&appliedPower!=='star')consumePower(s,s.offense,'star');
   if(kind==='punt'||kind==='fieldGoal'){settleSpecial(s,kind,yards);return;}
   if(kind==='fumble'||kind==='interception'){
     const catchSpot=Math.max(0,Math.min(100,s.spot+yards));
@@ -490,6 +511,7 @@ async function api(req,env,url){
       return;
     }
     if(url.pathname==='/api/power'){
+      if(body.id&&(s.selectedPower||s.reactedWithStar))return {error:'A power-up has already been used on this play.',status:409};
       if(s.phase!=='power')return {error:'No power-up window is open.'};
       if(body.powerWindowId!==undefined&&body.powerWindowId!==s.powerWindowId)return {error:'That power-up window has closed.'};
       if(body.powerStartedAt!==undefined&&body.powerStartedAt!==s.powerStartedAt)return {error:'That power-up window has closed.'};
@@ -503,6 +525,10 @@ async function api(req,env,url){
       }
       if(!offers.includes(id))return {error:'That power card is unavailable.'};
       if(id==='clutch'&&!['blue','red','yellow'].includes(body.die))return {error:'Choose a distance die to reroll.'};
+      const card=POWERS.find(power=>power.id===id);
+      s.powerEvent={id:s.version+1,player,card:id,die:body.die,name:card.name,
+        effect:id==='clutch'?`The offense rerolls the ${body.die} die before the kick is settled.`:card.detail,
+        expiresAt:Date.now()+4000};
       usePower(s,id,body.die);
       return;
     }
@@ -597,7 +623,28 @@ button.play-card[aria-pressed="true"]{outline:2px solid var(--lime);outline-offs
   .resolution-marker,.resolution-flight .resolution-sprite,.resolution-moving .pixel-legs,.result,.die.canroll{animation:none}
   .ball{transition:none}
 }
-</style></head><body><main id="app"></main><script>
+/* Power cards and uses remaining */
+.power .power-title,.power-title{display:flex;align-items:center;gap:8px}
+.power-icon{display:inline-flex;position:relative;width:20px;height:20px;flex:0 0 20px;background:#161c2a;border:1px solid currentColor}
+.power-icon::after{content:'';position:absolute;left:1px;top:1px;width:2px;height:2px;box-shadow:var(--pixels)}
+.power-icon.offense,.power-chip.offense{color:#ff8580}
+.power-icon.defense,.power-chip.defense{color:#83c8ff}
+.power-icon.special,.power-chip.special{color:#ffdd75}
+.power-tracker{border-top:1px solid var(--line);margin-top:10px;padding-top:8px}
+.power-tracker .versus{margin:5px 0;flex-wrap:wrap;gap:6px}
+.power-pips{display:inline-flex;gap:4px;margin-inline:5px}
+.power-pip{width:10px;height:10px;background:var(--lime);border:1px solid var(--lime)}
+.power-pip.used{background:transparent;border-color:var(--muted)}
+.power-hand{display:flex;flex-wrap:wrap;gap:5px;margin-top:7px}
+.power-chip{display:inline-flex;align-items:center;gap:5px;background:#131d2e;padding:3px 5px;font-size:14px}
+.power-chip.used{color:var(--muted)}
+.power-chip.used .power-icon{opacity:.5}
+.power-chip.used .power-chip-name{text-decoration:line-through}
+#power-notice{position:fixed;z-index:9;top:max(8px,env(safe-area-inset-top));left:50%;transform:translateX(-50%);width:min(420px,calc(100% - 32px));pointer-events:none}
+#power-notice .panel{margin:0;background:#0d1b2b;border-color:var(--lime);padding:10px 12px}
+#power-notice small{display:block;margin-top:4px}
+</style></head><body><main id="app"></main><div id="power-notice" role="status"></div><script>
+const POWER_ICONS=${JSON.stringify(POWER_ICONS)};
 const TEAM_PROFILES=${JSON.stringify(TEAM_PROFILES)},DIE_TYPES=${JSON.stringify(DIE_TYPES)};
 const POWERS=${JSON.stringify(POWERS)},TEAMS=${JSON.stringify(TEAMS)},PLAYS=${JSON.stringify(PLAYS)},MATRIX=${JSON.stringify(MATRIX)};
 ${PLAY_ART_SCRIPT}
@@ -614,7 +661,43 @@ document.querySelector('#join').onclick=async()=>{try{const r=await fetch('/api/
 }
 function save(){localStorage.setItem('cyberbowl-room',JSON.stringify({code:room.code,player}))}
 function inviteBox(){return \`<div class="eyebrow">GAME \${h(room.code)}</div><div class="codebox"><div><div class="hint">INVITE CODE</div><div class="code">\${h(room.code)}</div></div><button class="btn ghost" id="share" style="width:auto;min-height:40px;padding:9px 12px;font-size:14px">Share</button></div>\`}
-function selectedSetup(){const me=room.players[player],profile=TEAM_PROFILES[me.team];return \`<section class="panel">\${inviteBox()}<h2>Choose your team</h2><p class="hint">City teams only. Your opponent will choose a different team.</p><div class="team-grid">\${TEAMS.map(t=>\`<button class="team \${me.team===t?'selected':''}" data-team="\${h(t)}">\${h(t)}</button>\`).join('')}</div><div class="divider"></div>\${profile?\`<h2>\${h(me.team)}</h2><p class="hint">\${h(profile[0])}</p>\`:''}<h2>Pick two power cards</h2><p class="hint">\${profile?'Choose 2 of 3. A card is used once per half.':'Choose a city to see its power cards.'}</p><div class="powers">\${POWERS.filter(p=>profile?.slice(1).includes(p.id)).map(p=>\`<button class="power \${me.powers.includes(p.id)?'selected':''}" data-power="\${p.id}"><b>\${p.name}</b><small>\${p.detail}</small></button>\`).join('')}</div><button class="btn" id="ready" \${me.ready?'disabled':''}>\${me.ready?'You are ready ✓':'Lock in team & powers'}</button><div class="divider"></div>\${room.players.map((p,i)=>\`<div class="versus"><span>\${h(p.name||'Waiting for opponent')}</span><span class="vs">\${p.ready?\`READY · \${h(p.team)}\`:'CHOOSING…'}</span></div>\`).join('')}<p class="hint">\${room.players[1].name?'Both players lock in to continue.':'Share the code so your opponent can join.'}</p><button class="btn ghost" id="leave">Leave match</button></section>\`}
+function powerIcon(id){
+  const [type,icon]=Object.entries(POWER_ICONS).find(([,icon])=>icon.cards.includes(id));
+  const pixels=icon.pixels.flatMap((row,y)=>Array.from({length:8},(_,x)=>row&(1<<(7-x))?((x*2)+'px '+(y*2)+'px currentColor'):null).filter(Boolean));
+  return '<span class="power-icon '+type+'" aria-hidden="true" style="--pixels:'+pixels.join(',')+'"></span>';
+}
+function powerTitle(card){
+  return '<b class="power-title">'+powerIcon(card.id)+h(card.name)+'</b>';
+}
+function powerTracker(){
+  const counts=room.players.map(team=>{
+    const pips=Array.from({length:2},(_,i)=>'<i class="power-pip'+(i<team.remainingPowers?'':' used')+'"></i>').join('');
+    return '<span>'+h(team.name)+' <span class="power-pips" aria-hidden="true">'+pips+'</span>'+team.remainingPowers+'/2</span>';
+  }).join('');
+  const me=room.players[player];
+  const hand=me.powers.map(id=>{
+    const card=POWERS.find(p=>p.id===id);
+    if(!card)return '';
+    const used=me.used.includes(id);
+    return '<span class="power-chip'+(used?' used':'')+'">'+powerIcon(id)+'<span class="power-chip-name">'+h(card.name)+'</span>'+(used?' · Used':'')+'</span>';
+  }).join('');
+  return '<div class="power-tracker" aria-label="Power-ups remaining"><small>POWER-UPS REMAINING</small><div class="versus">'+counts+
+    '</div><div class="power-hand" aria-label="Your selected power-ups">'+hand+'</div></div>';
+}
+let powerNoticeKey=null,powerNoticeTimer;
+function syncPowerNotice(){
+  const event=room?.powerEvent;
+  const key=event?room.code+':'+event.id:null;
+  if(key===powerNoticeKey)return;
+  powerNoticeKey=key;
+  clearTimeout(powerNoticeTimer);
+  const notice=document.querySelector('#power-notice');
+  if(!event){notice.innerHTML='';return;}
+  notice.innerHTML='<div class="panel"><strong class="power-title">'+powerIcon(event.card)+
+    h(room.players[event.player].name)+' played '+h(event.name)+'.</strong><small>'+h(event.effect)+'</small></div>';
+  powerNoticeTimer=setTimeout(()=>{notice.innerHTML='';},event.remainingMs);
+}
+function selectedSetup(){const me=room.players[player],profile=TEAM_PROFILES[me.team];return \`<section class="panel">\${inviteBox()}<h2>Choose your team</h2><p class="hint">City teams only. Your opponent will choose a different team.</p><div class="team-grid">\${TEAMS.map(t=>\`<button class="team \${me.team===t?'selected':''}" data-team="\${h(t)}">\${h(t)}</button>\`).join('')}</div><div class="divider"></div>\${profile?\`<h2>\${h(me.team)}</h2><p class="hint">\${h(profile[0])}</p>\`:''}<h2>Pick two power cards</h2><p class="hint">\${profile?'Choose 2 of 3. A card is used once per half.':'Choose a city to see its power cards.'}</p><div class="powers">\${POWERS.filter(p=>profile?.slice(1).includes(p.id)).map(p=>\`<button class="power \${me.powers.includes(p.id)?'selected':''}" data-power="\${p.id}">\${powerTitle(p)}<small>\${p.detail}</small></button>\`).join('')}</div><button class="btn" id="ready" \${me.ready?'disabled':''}>\${me.ready?'You are ready ✓':'Lock in team & powers'}</button><div class="divider"></div>\${room.players.map((p,i)=>\`<div class="versus"><span>\${h(p.name||'Waiting for opponent')}</span><span class="vs">\${p.ready?\`READY · \${h(p.team)}\`:'CHOOSING…'}</span></div>\`).join('')}<p class="hint">\${room.players[1].name?'Both players lock in to continue.':'Share the code so your opponent can join.'}</p><button class="btn ghost" id="leave">Leave match</button></section>\`}
 function setupTossSummary(){
   const toss=room.coinToss;
   if(!toss?.choice)return '';
@@ -626,7 +709,7 @@ function setupTossSummary(){
 }
 function setup(){const joined=Boolean(room.players[1].name);app.innerHTML=shell(joined?\`<section class="hero" style="margin-top:23px"><div class="eyebrow">HEAD-TO-HEAD · INVITE ONLY</div><h1>Pick your<br><span>side.</span></h1><p>Choose your city and two power cards before kickoff.</p></section>\${setupTossSummary()}\${selectedSetup()}\`:'<section class="panel"><h2>Invite the away player</h2>'+inviteBox()+
     '<p class="hint">You’ll choose teams after they join.</p><button class="btn ghost" id="leave">Leave match</button></section>');document.querySelector('#share').onclick=async()=>{const url=location.href;try{if(navigator.share)await navigator.share({title:'Join my CyberBowl',text:\`Join my game with code \${room.code}\`,url});else{await navigator.clipboard.writeText(\`Join my CyberBowl: \${room.code} · \${url}\`);toast('Invite copied to clipboard')}}catch{}};document.querySelector('#leave').onclick=()=>exitMatch();if(!joined)return;document.querySelectorAll('[data-team]').forEach(b=>b.onclick=()=>{if(room.players[player].ready)return;if(room.players[player].team!==b.dataset.team)room.players[player].powers=[];room.players[player].team=b.dataset.team;render()});document.querySelectorAll('[data-power]').forEach(b=>b.onclick=()=>{if(room.players[player].ready)return;let a=room.players[player].powers||[],id=b.dataset.power;if(a.includes(id))a=a.filter(x=>x!==id);else if(a.length<2)a=[...a,id];else toast('Choose exactly two cards');room.players[player].powers=a;render()});document.querySelector('#ready').onclick=async()=>{try{if(!room.players[player].team||room.players[player].powers.length!==2)return toast('Choose a team and two power cards first');await api('setup',{team:room.players[player].team,powers:room.players[player].powers})}catch(e){toast(e.message)}}}
-function scoreboard(){const a=room.players[0],b=room.players[1],off=room.players[room.offense],movingRight=room.offense===0,pct=Math.max(0,Math.min(100,movingRight?room.spot:100-room.spot));return \`<section class="scoreboard"><div class="scoretop"><span>QUARTER \${room.quarter}</span><span>POSSESSION \${room.possession+1} / 2</span></div><div class="scores"><div class="club \${room.offense===0?'off':''}">\${h(a.team||a.name)}<strong>\${room.score[0]}</strong></div><div class="dash">:</div><div class="club \${room.offense===1?'off':''}">\${h(b.team||b.name)}<strong>\${room.score[1]}</strong></div></div><div class="fieldbar"><div class="ball" style="left:\${pct}%"></div></div><div class="endlabels"><span>\${movingRight?'OWN GOAL':'GOAL LINE'}</span><span>50 YD</span><span>\${movingRight?'GOAL LINE':'OWN GOAL'}</span></div><div class="game-meta"><div class="metric"><small>DOWN</small><b>\${['','1ST','2ND','3RD','4TH'][room.down]||'1ST'}</b></div><div class="metric"><small>TO GO</small><b>\${Math.max(0,room.firstDown-room.spot)} YDS</b></div><div class="metric metric-spot"><small>AT THE</small><b>\${h(room.fieldPosition)}</b></div></div><div class="versus"><span>\${h(off.team)} has the ball</span><span class="vs">\${h(room.players[1-room.offense].team)} ON D</span></div></section>\`}
+function scoreboard(){const a=room.players[0],b=room.players[1],off=room.players[room.offense],movingRight=room.offense===0,pct=Math.max(0,Math.min(100,movingRight?room.spot:100-room.spot));return \`<section class="scoreboard"><div class="scoretop"><span>QUARTER \${room.quarter}</span><span>POSSESSION \${room.possession+1} / 2</span></div><div class="scores"><div class="club \${room.offense===0?'off':''}">\${h(a.team||a.name)}<strong>\${room.score[0]}</strong></div><div class="dash">:</div><div class="club \${room.offense===1?'off':''}">\${h(b.team||b.name)}<strong>\${room.score[1]}</strong></div></div><div class="fieldbar"><div class="ball" style="left:\${pct}%"></div></div><div class="endlabels"><span>\${movingRight?'OWN GOAL':'GOAL LINE'}</span><span>50 YD</span><span>\${movingRight?'GOAL LINE':'OWN GOAL'}</span></div><div class="game-meta"><div class="metric"><small>DOWN</small><b>\${['','1ST','2ND','3RD','4TH'][room.down]||'1ST'}</b></div><div class="metric"><small>TO GO</small><b>\${Math.max(0,room.firstDown-room.spot)} YDS</b></div><div class="metric metric-spot"><small>AT THE</small><b>\${h(room.fieldPosition)}</b></div></div><div class="versus"><span>\${h(off.team)} has the ball</span><span class="vs">\${h(room.players[1-room.offense].team)} ON D</span></div>\${powerTracker()}</section>\`}
 function dieIcon(die){
   const name=die==='white'?'Passing':die[0].toUpperCase()+die.slice(1);
   return '<span class="dice-icon dice-'+die+'" role="img" aria-label="'+name+' die" title="'+name+' die">'+(die==='white'?'W':name[0])+'</span>';
@@ -714,9 +797,9 @@ function powerPhase(){
   const secs=Math.max(0,POWER_WINDOW_MS/1000-Math.floor((Date.now()-room.powerStartedAt)/1000));
   const cards=POWERS.filter(card=>room.offeredPowers.includes(card.id));
   const options=cards.map(card=>card.id==='clutch'
-    ? '<div class="power"><b>'+card.name+'</b><small>'+card.detail+'</small><div class="row">'+
+    ? '<div class="power">'+powerTitle(card)+'<small>'+card.detail+'</small><div class="row">'+
       ['blue','red','yellow'].map(die=>'<button class="btn secondary" data-use="clutch" data-reroll="'+die+'" '+(secs?'':'disabled')+'>'+die+'</button>').join('')+'</div></div>'
-    : '<button class="power" data-use="'+card.id+'" '+(secs?'':'disabled')+'><b>'+card.name+'</b><small>'+card.detail+'</small></button>').join('');
+    : '<button class="power" data-use="'+card.id+'" '+(secs?'':'disabled')+'>'+powerTitle(card)+'<small>'+card.detail+'</small></button>').join('');
   return '<div class="phase-title"><h2>Power play?</h2><span class="clock">0:'+String(secs).padStart(2,'0')+'</span></div>'+
     (cards.length?'<div class="powers">'+options+'</div><button class="btn secondary" id="passpower" '+(secs?'':'disabled')+'>Decline power cards</button>':
       '<div class="wait">Waiting for the power-up window to close…</div>');
@@ -750,6 +833,7 @@ function rolling(){
 function exitMatch(message=''){
   localStorage.removeItem('cyberbowl-room');
   room=null;
+  syncPowerNotice();
   pollFailures=0;
   landing(message);
 }
@@ -787,8 +871,8 @@ function playAnimationPanel(){
     '<div class="resolution-track"><span class="resolution-start"></span><div class="resolution-marker">'+
     '<div class="resolution-sprite">'+sprite+'</div></div></div></div>';
 }
-function resultPanel(){let r=room.result||{};return \`<div class="result"><div class="result-tag">\${room.phase==='over'?'FINAL RESULT':'PLAY RESULT'}</div><h1>\${h(r.headline||'PLAY COMPLETE')}</h1><p>\${h(r.note||\`\${r.yards>0?'Ball moves forward':r.yards<0?'Ball moves back':'Ball stays put'}\${r.yards?\` · \${Math.abs(r.yards)} yards\`:''}\`)}</p></div>\${nextPlayControls()}\`}
-function game(){let inside='';if(room.phase==='playing')inside=selectPlay();else if(room.phase==='power')inside=powerPhase();else if(room.phase==='choice')inside=player===room.offense?\`<div class="phase-title"><h2>Take the points?</h2><span class="clock">YOUR CALL</span></div><p class="hint">This matchup gives offense a choice: bank 15 yards or risk the yellow die.</p><div class="row"><button class="btn" data-choice="15">Take 15 yards</button><button class="btn secondary" data-choice="yellow">\${dieIcon("yellow")} Roll yellow</button></div>\`:\`<div class="wait"><span class="spin">◌</span><b>OFFENSE HAS THE CHOICE</b><p class="hint">Take a guaranteed 15 yards or roll the yellow die.</p></div>\`;else if(room.phase==='rolling')inside=rolling();else if(room.phase==='diceReveal')inside=diceRecap();else if(room.phase==='animating')inside=playAnimationPanel()+(room.diceReveal?diceRecap():'');else if(room.phase==='result'||room.phase==='over')inside=resultPanel();
+function resultPanel(){let r=room.result||{};return \`<div class="result"><div class="result-tag">\${room.phase==='over'?'FINAL RESULT':'PLAY RESULT'}</div><h1>\${h(r.headline||'PLAY COMPLETE')}</h1><p>\${h(r.note||\`\${r.yards>0?'Ball moves forward':r.yards<0?'Ball moves back':'Ball stays put'}\${r.yards?\` · \${Math.abs(r.yards)} yards\`:''}\`)}</p>\${r.powerImpact?\`<p>\${h(r.powerImpact)}</p>\`:''}</div>\${nextPlayControls()}\`}
+function game(){syncPowerNotice();let inside='';if(room.phase==='playing')inside=selectPlay();else if(room.phase==='power')inside=powerPhase();else if(room.phase==='choice')inside=player===room.offense?\`<div class="phase-title"><h2>Take the points?</h2><span class="clock">YOUR CALL</span></div><p class="hint">This matchup gives offense a choice: bank 15 yards or risk the yellow die.</p><div class="row"><button class="btn" data-choice="15">Take 15 yards</button><button class="btn secondary" data-choice="yellow">\${dieIcon("yellow")} Roll yellow</button></div>\`:\`<div class="wait"><span class="spin">◌</span><b>OFFENSE HAS THE CHOICE</b><p class="hint">Take a guaranteed 15 yards or roll the yellow die.</p></div>\`;else if(room.phase==='rolling')inside=rolling();else if(room.phase==='diceReveal')inside=diceRecap();else if(room.phase==='animating')inside=playAnimationPanel()+(room.diceReveal?diceRecap():'');else if(room.phase==='result'||room.phase==='over')inside=resultPanel();
 app.innerHTML=shell(\`<section class="hero" style="margin:18px 0 10px"><div class="eyebrow">\${h(room.code)} · \${room.phase==='over'?'FINAL':\`QUARTER \${room.quarter}\`}</div><h1 style="font-size:43px">Drive <span>on.</span></h1></section>\${scoreboard()}\${revealPanel()}\${room.diceReveal&&!['diceReveal','animating'].includes(room.phase)?\`<section class="panel">\${diceRecap()}</section>\`: ''}<section class="panel">\${inside}</section>\${room.phase==='over'?\`<div class="panel"><h2>\${room.winner==='TIE'?'IT’S A TIE':\`\${h(room.players[room.winner]?.team)} WINS!\`}</h2><button class="btn ghost" id="home">Exit match</button></div>\`:\`<button class="btn ghost" id="forfeit" \${forfeiting?'disabled':''}>Forfeit and exit</button>\`}<section class="panel"><div class="eyebrow">GAME FEED</div><div class="log">\${(room.log||[]).map(x=>\`<div>\${h(x.message)}</div>\`).join('')||'<div>Kickoff is almost here…</div>'}</div></section>\`);
 document.querySelectorAll('[data-art]').forEach(canvas=>drawPlayArt(canvas,Number(canvas.dataset.art),canvas.dataset.defense==='true'));
 const selectionCode=room.code,selectionStart=room.pickStartedAt;
