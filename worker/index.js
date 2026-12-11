@@ -606,6 +606,13 @@ const HTML = `<!doctype html>
 button.play-card:hover,button.play-card:focus-visible{outline:2px solid var(--lime);outline-offset:2px}
 button.play-card:active{transform:translateY(2px)}
 button.play-card[aria-pressed="true"]{outline:2px solid var(--lime);outline-offset:2px}
+.play-tabs{display:grid;grid-template-columns:1fr 1fr;margin:0 0 12px;border:2px solid #4a5866}
+.play-tabs button{min-height:44px;padding:6px 4px;border:0;background:#474d55;color:var(--white);font:clamp(8px,2.5vw,11px)/1.5 'Press Start 2P',monospace}
+.play-tabs button+button{border-left:2px solid #273743}
+.play-tabs [data-play-tab="offense"][aria-pressed="true"]{background:#96373e}
+.play-tabs [data-play-tab="special"][aria-pressed="true"]{background:#ffdd75;color:#101728}
+.play-tabs button:focus-visible{outline:2px solid var(--lime);outline-offset:-3px}
+.play-card.special{--card-ink:#ffdd75;--card-shade:#242335;min-height:72px;padding:12px}
 #lock-play{margin-top:12px}
 #lock-play:disabled{opacity:.6}
 .card-side{display:block;color:var(--card-ink);font-size:14px;letter-spacing:.08em}
@@ -783,8 +790,15 @@ function revealPanel(){
     playCard(offense,false)+playCard(defense,true)+'</div><div class="matchup-outcome"><span>Table outcome</span>'+
     outcomeChip(cell)+'</div>'+chosen+'</section>';
 }
+function currentPlayDraft(){
+  if(playDraft?.code!==room.code||playDraft.player!==player||playDraft.start!==room.pickStartedAt){
+    playDraft={code:room.code,player,start:room.pickStartedAt,tab:'offense',choices:{}};
+  }
+  return playDraft;
+}
 function selectedPlay(){
-  return playDraft?.code===room.code&&playDraft?.player===player&&playDraft?.start===room.pickStartedAt?playDraft.play:null;
+  const draft=currentPlayDraft();
+  return draft.choices[draft.tab];
 }
 function playWindowClosed(){
   return Date.now()-room.pickStartedAt>=PICK_WINDOW_MS;
@@ -797,7 +811,11 @@ function updatePlayControls(){
     button.disabled=blocked;
     button.setAttribute('aria-pressed',String(button.dataset.play===selected));
   });
-  document.querySelectorAll('[data-special]').forEach(button=>button.disabled=blocked);
+  document.querySelectorAll('[data-special]').forEach(button=>{
+    button.disabled=blocked;
+    button.setAttribute('aria-pressed',String(button.dataset.special===selected));
+  });
+  document.querySelectorAll('[data-play-tab]').forEach(button=>button.disabled=blocked);
   const lock=document.querySelector('#lock-play');
   if(lock)lock.disabled=blocked||!selected;
   const status=document.querySelector('#pick-timeout');
@@ -821,18 +839,22 @@ async function playTransition(path,body){
 function selectPlay(){
   const mine=room.picks?.[player],offense=player===room.offense;
   const secs=Math.max(0,Math.ceil((PICK_WINDOW_MS-(Date.now()-room.pickStartedAt))/1000));
-  const header='<div class="phase-title"><h2>'+(offense?'Choose an offense card':'Choose a defense card')+
+  const header='<div class="phase-title"><h2>'+(offense?'Choose a play':'Choose a defense card')+
     '</h2><span class="clock">0:'+String(secs).padStart(2,'0')+'</span></div>';
-  const special=offense?'<div class="eyebrow">SPECIAL TEAMS</div><div class="row">'+
-    '<button class="btn secondary" data-special="punt">Punt</button>'+
-    '<button class="btn secondary" data-special="fieldGoal">Field goal</button>'+
-    '</div><p class="hint">Punts and field goals roll all three distance dice.</p>':'';
-  if(mine)return header+special+'<div class="wait"><b>PLAY LOCKED IN</b><p class="hint">Waiting for '+h(room.players[1-player].name)+
+  if(mine)return header+'<div class="wait"><b>PLAY LOCKED IN</b><p class="hint">Waiting for '+h(room.players[1-player].name)+
     ' to lock in.</p><div class="locked-card">'+playCard(PLAYS.indexOf(mine),!offense)+'</div></div>';
-  return header+special+'<p class="hint">Highlight a card, then lock it in. Unlocked plays are chosen at random when the clock expires.</p>'+
+  const tab=currentPlayDraft().tab;
+  const tabs=offense?'<div class="play-tabs" role="group" aria-label="Offensive play category">'+
+    [['offense','OFFENSE'],['special','SPECIAL TEAMS']].map(([id,name])=>'<button type="button" data-play-tab="'+id+
+      '" aria-pressed="'+(tab===id)+'">'+name+'</button>').join('')+'</div>':'';
+  const choices=offense&&tab==='special'
+    ? [['punt','Punt'],['fieldGoal','Field Goal']].map(([id,name])=>'<button type="button" class="play-card special" data-special="'+id+
+      '"><strong class="card-name">'+name+'</strong></button>').join('')
+    : PLAYS.map((_,i)=>playCard(i,!offense,true)).join('');
+  return header+tabs+'<p class="hint">Highlight a '+(offense&&tab==='special'?'kick':'card')+
+    ', then lock it in. Unlocked plays are chosen at random when the clock expires.</p>'+
     '<p class="hint" role="status" id="pick-timeout" hidden>Time expired. Waiting for the game to choose any unlocked plays.</p>'+
-    '<div class="play-grid">'+PLAYS.map((_,i)=>playCard(i,!offense,true)).join('')+
-    '</div><button type="button" class="btn" id="lock-play" disabled>Lock In Play</button>';
+    '<div class="play-grid">'+choices+'</div><button type="button" class="btn" id="lock-play" disabled>Lock In Play</button>';
 }
 function powerPhase(){
   const secs=Math.max(0,POWER_WINDOW_MS/1000-Math.floor((Date.now()-room.powerStartedAt)/1000));
@@ -947,20 +969,30 @@ app.innerHTML=shell(\`<section class="hero" style="margin:18px 0 10px"><div clas
 document.querySelectorAll('[data-art]').forEach(canvas=>drawPlayArt(canvas,Number(canvas.dataset.art),canvas.dataset.defense==='true'));
 const selectionCode=room.code,selectionStart=room.pickStartedAt;
 const activeSelection=()=>room?.phase==='playing'&&room.code===selectionCode&&room.pickStartedAt===selectionStart&&!transitioning&&!playWindowClosed();
-document.querySelectorAll('[data-play]').forEach(button=>button.onclick=()=>{
+const highlight=button=>{
   if(!activeSelection()||room.picks?.[player])return;
-  playDraft={code:room.code,player,start:selectionStart,play:button.dataset.play};
+  const draft=currentPlayDraft();
+  draft.choices[draft.tab]=button.dataset.play??button.dataset.special;
   updatePlayControls();
+};
+document.querySelectorAll('[data-play]').forEach(button=>button.onclick=()=>highlight(button));
+document.querySelectorAll('[data-special]').forEach(button=>button.onclick=()=>highlight(button));
+document.querySelectorAll('[data-play-tab]').forEach(button=>button.onclick=()=>{
+  if(!activeSelection()||room.offense!==player||room.picks?.[player])return;
+  const draft=currentPlayDraft(),tab=button.dataset.playTab;
+  if(draft.tab===tab)return;
+  draft.tab=tab;
+  game();
+  document.querySelector('[data-play-tab="'+tab+'"]').focus({preventScroll:true});
 });
 const lock=document.querySelector('#lock-play');
 if(lock)lock.onclick=()=>{
   if(!activeSelection()||room.picks?.[player])return;
   const play=selectedPlay();
-  if(play) return playTransition('pick',{play,pickStartedAt:selectionStart});
+  if(!play)return;
+  if(currentPlayDraft().tab==='special')return playTransition('special',{action:play,pickStartedAt:selectionStart});
+  return playTransition('pick',{play,pickStartedAt:selectionStart});
 };
-document.querySelectorAll('[data-special]').forEach(button=>button.onclick=()=>{
-  if(activeSelection())return playTransition('special',{action:button.dataset.special,pickStartedAt:selectionStart});
-});
 updatePlayControls();
 if(room.phase==='power'){
   const powerWindowId=room.powerWindowId,powerStartedAt=room.powerStartedAt;
