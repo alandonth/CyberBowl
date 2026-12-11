@@ -730,8 +730,8 @@ button.play-card[aria-pressed="true"]{outline:2px solid var(--lime);outline-offs
 .next-play-card .phase-title{margin-top:0}
 @media(max-width:380px){.match-header-controls .status{display:none}}
 /* Shared reactions stay outside the gameplay controls. */
-.reaction-bar{display:flex;justify-content:flex-end;gap:5px;margin:10px 0 -6px}
-.reaction-bar button{display:grid;place-items:center;min-width:44px;min-height:44px;padding:0;border:1px solid #354759;border-radius:2px;background:#0c1e2b;font-size:21px}
+.reaction-bar{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin:10px 0 -6px}
+.reaction-bar button{display:grid;place-items:center;min-width:0;min-height:44px;padding:0;border:1px solid #354759;border-radius:2px;background:#0c1e2b;font-size:21px}
 .reaction-bar button:focus-visible{outline:2px solid var(--lime);outline-offset:2px}
 .reaction-bar button:active{background:#20354b}
 #reaction-layer{position:fixed;inset:0;overflow:hidden;pointer-events:none;z-index:7}
