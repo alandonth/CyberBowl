@@ -99,6 +99,7 @@ function nextPossession(s,{nextSpot=25,onDowns=false,receiving=false}={}){
 const POWER_WINDOW_MS = 8000;
 const PICK_WINDOW_MS = 20000;
 const READY_WINDOW_MS = 20000;
+const FIXED_MATCHUP_REVEAL_MS = 3000;
 function powerOffers(s,player){
   if(s.powerDeclined?.includes(player))return [];
   const offense=player===s.offense,stage=s.powerStage??'before';
@@ -131,7 +132,14 @@ function revealPlays(s,message){
   s.defensePlay=s.picks[1-s.offense];
   s.matchup=playMatchup(s);
   pushLog(s,message??`PLAY REVEALED · ${s.offensePlay} vs ${s.defensePlay}`);
-  if(!openPowerWindow(s,'before'))resolveTable(s);
+  if(openPowerWindow(s,'before'))return;
+  if(['5','-5'].includes(s.matchup.cell)){
+    s.phase='matchupReveal';
+    s.matchupRevealUntil=Date.now()+FIXED_MATCHUP_REVEAL_MS;
+    s.pickStartedAt=null;
+    return;
+  }
+  resolveTable(s);
 }
 function completePass(s,yards,note=''){
   s.completedPass={yards,note};
@@ -287,6 +295,7 @@ function resolveAnimation(s){
   finishPlay(s);
 }
 function finishPlay(s){
+  s.matchupRevealUntil=null;
   s.readyUntil=null;
   s.playAnimation=null;
   s.pendingResolution=null;
@@ -454,6 +463,12 @@ async function api(req,env,url){
     }else if(s.phase==='power'&&Date.now()-s.powerStartedAt>=POWER_WINDOW_MS){
       await mutate(env,code,r=>{
         if(r.phase==='power'&&Date.now()-r.powerStartedAt>=POWER_WINDOW_MS)declinePower(r);
+      });
+    }else if(s.phase==='matchupReveal'&&Date.now()>=s.matchupRevealUntil){
+      await mutate(env,code,r=>{
+        if(r.phase!=='matchupReveal'||Date.now()<r.matchupRevealUntil)return {unchanged:true};
+        r.matchupRevealUntil=null;
+        resolveTable(r);
       });
     }else if(s.phase==='diceReveal'&&Date.now()>=s.diceReveal.until){
       await mutate(env,code,r=>{
@@ -997,7 +1012,7 @@ function quitControl(){
     '><span class="control-x" aria-hidden="true">×</span> QUIT</button>';
 }
 function resolutionDetails(){
-  if(!['power','choice','rolling','diceReveal'].includes(room.phase))return '';
+  if(!['matchupReveal','power','choice','rolling','diceReveal'].includes(room.phase))return '';
   const dice=room.powerPlay?powerPlayPanels():room.diceReveal&&room.phase!=='diceReveal'
     ?'<section class="panel">'+diceRecap()+'</section>':'';
   return revealPanel()+dice;
@@ -1106,7 +1121,7 @@ function render(){
   if(!room)return landing();
   if(room.phase==='lobby')setup();
   else if(room.phase==='coinToss')coinTossScreen();
-  else if(['playing','power','choice','rolling','diceReveal','animating','result','over'].includes(room.phase))game();
+  else if(['playing','matchupReveal','power','choice','rolling','diceReveal','animating','result','over'].includes(room.phase))game();
   else matchRecovery({code:room.code,player},'The match returned an unrecognized phase. Retry, or go home and check the code.');
 }
 async function readMatch({code,player}){
